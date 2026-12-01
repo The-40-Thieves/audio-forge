@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import wave
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future
 from pathlib import Path
+from typing import Any
 from unittest import TestCase, main, mock
 
 import forge_gpu_worker as worker
@@ -200,6 +202,98 @@ class YueTimeoutTests(TestCase):
                 worker.run_yue2_remote(
                     "soul", "la", "full", 32, 1, "x/y", timeout_s=bad
                 )
+
+    def _run_yue2_budget_case(
+        self,
+        values: tuple[Any, Any, str, str],
+        closed_calls: list[int],
+        seen_dirs: list[str],
+    ) -> tuple[dict[str, str] | None, Path]:
+        seen_dir: list[Path] = []
+
+        class BudgetJob:
+            def __init__(self, resolved: tuple[str, str, str, str]) -> None:
+                self._values = resolved
+
+            def result(self, timeout: float | None = None) -> tuple[str, str, str, str]:
+                _ = timeout
+                return self._values
+
+            def cancel(self) -> None:
+                pass
+
+        class BudgetClient:
+            def __init__(
+                self, space_id: str, download_files: str | None = None
+            ) -> None:
+                _ = space_id
+                assert download_files is not None
+                seen_dir.append(Path(download_files))
+                seen_dirs.append(download_files)
+
+            def submit(self, **_kwargs: object) -> BudgetJob:
+                d = seen_dir[0]
+                vals = tuple(str(v(d)) if callable(v) else str(v) for v in values)
+                return BudgetJob((vals[0], vals[1], vals[2], vals[3]))
+
+            def close(self) -> None:
+                closed_calls[0] += 1
+
+        fake_gc = fake_module("gradio_client", Client=BudgetClient)
+        with mock.patch.dict(sys.modules, {"gradio_client": fake_gc}):
+            out = worker.run_yue2_remote("soul", "la", "full", 32, 1, "x/y")
+        return out, seen_dir[0]
+
+    def test_yue2_remote_enforces_download_dir_byte_budget_and_text_cap(self) -> None:
+        closed_calls = [0]
+        seen_dirs: list[str] = []
+
+        def make_file(name: str, data: bytes) -> Any:
+            def _mk(d: Path) -> str:
+                p = d / name
+                p.write_bytes(data)
+                return str(p)
+
+            return _mk
+
+        res, ok_dir = self._run_yue2_budget_case(
+            (make_file("a.mp3", b"ID3ok"), make_file("a.flac", b"fLaCok"), "X:1", "2s"),
+            closed_calls,
+            seen_dirs,
+        )
+        try:
+            self.assertIsNotNone(res)
+            self.assertEqual(closed_calls[0], 1)
+        finally:
+            shutil.rmtree(ok_dir, ignore_errors=True)
+
+        with mock.patch.object(worker, "YUE2_MAX_FILE_BYTES", 8):
+            with self.assertRaises(RuntimeError):
+                self._run_yue2_budget_case(
+                    (
+                        make_file("big.mp3", b"0123456789"),
+                        make_file("ok.flac", b"fLaC"),
+                        "X:1",
+                        "1s",
+                    ),
+                    closed_calls,
+                    seen_dirs,
+                )
+        self.assertFalse(Path(seen_dirs[-1]).exists())
+        self.assertEqual(closed_calls[0], 2)
+
+        with self.assertRaises(RuntimeError):
+            self._run_yue2_budget_case(
+                (
+                    make_file("a.mp3", b"ID3"),
+                    make_file("a.flac", b"fLaC"),
+                    "A" * (worker.YUE2_MAX_TEXT_CHARS + 1),
+                    "1s",
+                ),
+                closed_calls,
+                seen_dirs,
+            )
+        self.assertEqual(closed_calls[0], 3)
 
 
 class RunDenoiseTests(TestCase):

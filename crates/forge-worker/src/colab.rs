@@ -18,7 +18,52 @@ use crate::local_gpu::{
 use crate::routing::SeparationConfig;
 
 const MAX_COLAB_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_COLAB_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_COLAB_RESPONSE_BYTES: u64 = 320 * 1024 * 1024;
+const MAX_COLAB_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COLAB_TOTAL_DECODED_BYTES: usize = 240 * 1024 * 1024;
+const MAX_COLAB_WARNINGS: usize = 32;
+const MAX_COLAB_STAGES: usize = 32;
+const MAX_COLAB_DIAG_CHARS: usize = 256;
+
+/// Neutralizes C0/C1 control characters and Unicode line/bidi controls and caps length for logs.
+pub(crate) fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut count = 0_usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let is_unsafe = ch.is_control()
+            || matches!(
+                ch,
+                '\u{0085}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+        if is_unsafe {
+            for esc in ch.escape_default() {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(esc);
+                count += 1;
+            }
+        } else if count < max_chars {
+            out.push(ch);
+            count += 1;
+        } else {
+            truncated = true;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push_str(" [truncated]");
+    }
+    out
+}
 
 fn is_blocked_private_or_metadata_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -119,9 +164,10 @@ fn execute_task_with_audio(
     let reply = post_json_blocking(&url, &body, timeout)?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         let detail = reply.get("error").or_else(|| reply.get("detail"));
+        let msg = detail.map_or_else(|| reply.to_string(), Value::to_string);
         return Err(ForgeError::WorkerError(format!(
             "Colab worker reported failure: {}",
-            detail.map_or_else(|| reply.to_string(), Value::to_string)
+            sanitize_diagnostic_text(&msg, MAX_COLAB_DIAG_CHARS)
         )));
     }
     Ok(reply)
@@ -145,18 +191,64 @@ fn validate_decoded_artifact_header(bytes: &[u8], out_path: &Path, label: &str) 
     }
 }
 
-fn decode_b64_to_path(b64: &str, out_path: &Path, label: &str) -> Result<PathBuf> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| ForgeError::WorkerError(format!("Colab {label} is not base64: {e}")))?;
-    validate_decoded_artifact_header(&bytes, out_path, label)?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
+fn create_staging_artifact_file(out_path: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
+
+fn decode_b64_to_path_bounded(
+    b64: &str,
+    out_path: &Path,
+    label: &str,
+    remaining_budget: &mut usize,
+) -> Result<PathBuf> {
+    let max_allowed = MAX_COLAB_ARTIFACT_BYTES.min(*remaining_budget);
+    let max_encoded = (max_allowed / 3).saturating_add(1).saturating_mul(4);
+    if b64.len() > max_encoded {
+        return Err(ForgeError::WorkerError(format!(
+            "Colab {label} encoded size ({} bytes) exceeds decoded budget ({max_allowed} bytes)",
+            b64.len()
+        )));
     }
-    std::fs::write(out_path, bytes)?;
+    let mut tmp = create_staging_artifact_file(out_path)?;
+    let mut scratch = Vec::with_capacity(49_152);
+    let mut header = [0_u8; 12];
+    let mut header_len = 0_usize;
+    let mut decoded_total = 0_usize;
+    for chunk in b64.as_bytes().chunks(65_536) {
+        scratch.clear();
+        base64::engine::general_purpose::STANDARD
+            .decode_vec(chunk, &mut scratch)
+            .map_err(|e| ForgeError::WorkerError(format!("Colab {label} is not base64: {e}")))?;
+        decoded_total = decoded_total.saturating_add(scratch.len());
+        if decoded_total > max_allowed {
+            return Err(ForgeError::WorkerError(format!(
+                "Colab {label} exceeds decoded byte budget ({max_allowed} bytes)"
+            )));
+        }
+        if header_len < header.len() {
+            let take = (header.len() - header_len).min(scratch.len());
+            header[header_len..header_len + take].copy_from_slice(&scratch[..take]);
+            header_len += take;
+        }
+        std::io::Write::write_all(&mut tmp, &scratch)?;
+    }
+    validate_decoded_artifact_header(&header[..header_len], out_path, label)?;
+    std::io::Write::flush(&mut tmp)?;
+    *remaining_budget = remaining_budget.saturating_sub(decoded_total);
+    tmp.persist(out_path)
+        .map_err(|e| ForgeError::WorkerError(format!("Failed saving {label}: {}", e.error)))?;
     Ok(out_path.to_path_buf())
+}
+
+#[cfg(test)]
+fn decode_b64_to_path(b64: &str, out_path: &Path, label: &str) -> Result<PathBuf> {
+    let mut budget = MAX_COLAB_TOTAL_DECODED_BYTES;
+    decode_b64_to_path_bounded(b64, out_path, label, &mut budget)
 }
 
 fn extract_warnings(reply: &Value) -> Vec<String> {
@@ -165,7 +257,11 @@ fn extract_warnings(reply: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .take(MAX_COLAB_WARNINGS)
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(|s| sanitize_diagnostic_text(s, MAX_COLAB_DIAG_CHARS))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -218,7 +314,7 @@ pub(crate) fn separate(
     ] {
         payload.insert(k.to_string(), v);
     }
-    let reply = execute_task_with_audio(
+    let mut reply = execute_task_with_audio(
         base_url,
         "separate_stems",
         input_path,
@@ -226,29 +322,35 @@ pub(crate) fn separate(
         config.http_timeout,
     )?;
     let warnings = extract_warnings(&reply);
-    let bundle = write_stems(&reply, output_dir)?;
+    let bundle = write_stems(&mut reply, output_dir)?;
     Ok((bundle, warnings))
 }
 
 fn decode_audio_task_reply(
-    reply: &Value,
+    reply: &mut Value,
     default_backend: &str,
     out_path: PathBuf,
     label: &str,
     task_name: &str,
 ) -> Result<(PathBuf, String)> {
-    let b64 = reply
-        .pointer("/data/audio_b64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ForgeError::WorkerError(format!("Colab {task_name} reply missing data.audio_b64"))
-        })?;
-    let path = decode_b64_to_path(b64, &out_path, label)?;
     let backend = reply
         .pointer("/data/backend")
         .and_then(Value::as_str)
-        .unwrap_or(default_backend)
-        .to_string();
+        .map_or_else(
+            || default_backend.to_string(),
+            |s| sanitize_diagnostic_text(s, 128),
+        );
+    let Some(Value::String(b64)) = reply
+        .pointer_mut("/data")
+        .and_then(Value::as_object_mut)
+        .and_then(|d| d.remove("audio_b64"))
+    else {
+        return Err(ForgeError::WorkerError(format!(
+            "Colab {task_name} reply missing data.audio_b64"
+        )));
+    };
+    let mut budget = MAX_COLAB_TOTAL_DECODED_BYTES;
+    let path = decode_b64_to_path_bounded(&b64, &out_path, label, &mut budget)?;
     Ok((path, backend))
 }
 
@@ -265,10 +367,10 @@ pub(crate) fn denoise(
     if let Some(lim) = attenuation_limit_db {
         payload.insert("attenuation_limit_db".to_string(), json!(lim));
     }
-    let reply = execute_task_with_audio(base_url, "denoise", input_path, payload, timeout)?;
+    let mut reply = execute_task_with_audio(base_url, "denoise", input_path, payload, timeout)?;
     let out_path = output_dir.join(format!("{}_denoised.wav", file_stem_safe(input_path)));
     let (denoised, used_backend) =
-        decode_audio_task_reply(&reply, backend, out_path, "denoised audio", "denoise")?;
+        decode_audio_task_reply(&mut reply, backend, out_path, "denoised audio", "denoise")?;
     Ok(NeuralDenoiseResult {
         denoised,
         backend: used_backend,
@@ -281,16 +383,21 @@ pub(crate) fn transcribe(
     output_dir: &Path,
     timeout: Duration,
 ) -> Result<MidiTranscribeResult> {
-    let reply = execute_task_with_audio(base_url, "transcribe", input_path, Map::new(), timeout)?;
-    let b64 = reply
-        .pointer("/data/midi_b64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ForgeError::WorkerError("Colab transcribe reply missing data.midi_b64".into())
-        })?;
+    let mut reply =
+        execute_task_with_audio(base_url, "transcribe", input_path, Map::new(), timeout)?;
+    let Some(Value::String(b64)) = reply
+        .pointer_mut("/data")
+        .and_then(Value::as_object_mut)
+        .and_then(|d| d.remove("midi_b64"))
+    else {
+        return Err(ForgeError::WorkerError(
+            "Colab transcribe reply missing data.midi_b64".into(),
+        ));
+    };
     let out_path = output_dir.join(format!("{}_basic_pitch.mid", file_stem_safe(input_path)));
+    let mut budget = MAX_COLAB_TOTAL_DECODED_BYTES;
     Ok(MidiTranscribeResult {
-        midi: decode_b64_to_path(b64, &out_path, "MIDI")?,
+        midi: decode_b64_to_path_bounded(&b64, &out_path, "MIDI", &mut budget)?,
     })
 }
 
@@ -311,14 +418,15 @@ pub(crate) fn restore(
     if let Some(cs) = chunk_secs {
         payload.insert("chunk_secs".to_string(), json!(cs));
     }
-    let reply = execute_task_with_audio(base_url, "restore", input_path, payload, timeout)?;
+    let mut reply = execute_task_with_audio(base_url, "restore", input_path, payload, timeout)?;
     let out_path = output_dir.join(format!("{}_restored.wav", file_stem_safe(input_path)));
+    let warnings = extract_warnings(&reply);
     let (restored, used_backend) =
-        decode_audio_task_reply(&reply, backend, out_path, "restored audio", "restore")?;
+        decode_audio_task_reply(&mut reply, backend, out_path, "restored audio", "restore")?;
     Ok(NeuralRestoreResult {
         restored,
         backend: used_backend,
-        warnings: extract_warnings(&reply),
+        warnings,
     })
 }
 
@@ -342,24 +450,35 @@ pub(crate) fn vocal_rescue(
         payload.insert("reference_filename".to_string(), json!(ref_name));
         payload.insert("reference_voice_b64".to_string(), json!(ref_b64));
     }
-    let reply = execute_task_with_audio(base_url, "vocal_rescue", input_path, payload, timeout)?;
+    let mut reply =
+        execute_task_with_audio(base_url, "vocal_rescue", input_path, payload, timeout)?;
     let out_path = output_dir.join(format!("{}_vocal_rescued.wav", file_stem_safe(input_path)));
-    let (rescued, used_backend) =
-        decode_audio_task_reply(&reply, backend, out_path, "rescued vocal", "vocal_rescue")?;
     let stages = reply
         .pointer("/data/stages")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .take(MAX_COLAB_STAGES)
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(|s| sanitize_diagnostic_text(s, MAX_COLAB_DIAG_CHARS))
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let warnings = extract_warnings(&reply);
+    let (rescued, used_backend) = decode_audio_task_reply(
+        &mut reply,
+        backend,
+        out_path,
+        "rescued vocal",
+        "vocal_rescue",
+    )?;
     Ok(VocalRescueResult {
         rescued,
         backend: used_backend,
         stages,
-        warnings: extract_warnings(&reply),
+        warnings,
     })
 }
 
@@ -422,28 +541,10 @@ fn post_json_blocking(url: &str, body: &Value, timeout: Duration) -> Result<Valu
     })
 }
 
-async fn post_json(url: &str, body: &Value, timeout: Duration) -> Result<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(30)))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| ForgeError::WorkerError(format!("HTTP client init failed: {e}")))?;
-    let mut req = client.post(url).json(body);
-    if let Ok(token) = std::env::var("FORGE_COLAB_API_TOKEN") {
-        let t = token.trim();
-        if !t.is_empty() {
-            req = req.bearer_auth(t);
-        }
-    }
-    let mut resp = req.send().await.map_err(|e| {
-        let kind = if e.is_timeout() {
-            "timed out"
-        } else {
-            "failed"
-        };
-        ForgeError::WorkerError(format!("Colab request to {url} {kind}: {e}"))
-    })?;
+async fn stream_bounded_colab_response(
+    url: &str,
+    mut resp: reqwest::Response,
+) -> Result<(reqwest::StatusCode, std::fs::File, Vec<u8>)> {
     let status = resp.status();
     if let Some(len) = resp.content_length()
         && len > MAX_COLAB_RESPONSE_BYTES
@@ -452,31 +553,79 @@ async fn post_json(url: &str, body: &Value, timeout: Duration) -> Result<Value> 
             "Colab response ({len} bytes) exceeds safety limit ({MAX_COLAB_RESPONSE_BYTES} bytes)"
         )));
     }
-    let mut raw = Vec::new();
+    let mut tmp = tempfile::tempfile()?;
+    let mut total_bytes = 0_u64;
+    let mut preview_bytes = Vec::<u8>::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        ForgeError::WorkerError(format!("Colab response from {url} was cut off: {e}"))
+        ForgeError::WorkerError(format!(
+            "Colab response from {url} was cut off: {}",
+            sanitize_diagnostic_text(&e.to_string(), MAX_COLAB_DIAG_CHARS)
+        ))
     })? {
-        if raw.len().saturating_add(chunk.len()) > MAX_COLAB_RESPONSE_BYTES as usize {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > MAX_COLAB_RESPONSE_BYTES {
             return Err(ForgeError::WorkerError(format!(
                 "Colab response exceeded safety limit ({MAX_COLAB_RESPONSE_BYTES} bytes)"
             )));
         }
-        raw.extend_from_slice(&chunk);
+        if status.is_success() {
+            std::io::Write::write_all(&mut tmp, &chunk)?;
+        } else if preview_bytes.len() < 1024 {
+            let take = (1024 - preview_bytes.len()).min(chunk.len());
+            preview_bytes.extend_from_slice(&chunk[..take]);
+        }
     }
+    Ok((status, tmp, preview_bytes))
+}
+
+async fn post_json(url: &str, body: &Value, timeout: Duration) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| ForgeError::WorkerError(format!("HTTP client init failed: {e}")))?;
+    let mut req = client.post(url).json(body);
+    if let Ok(token) = std::env::var("FORGE_COLAB_API_TOKEN")
+        && !token.trim().is_empty()
+    {
+        req = req.bearer_auth(token.trim());
+    }
+    let resp = req.send().await.map_err(|e| {
+        let kind = if e.is_timeout() {
+            "timed out"
+        } else {
+            "failed"
+        };
+        ForgeError::WorkerError(format!(
+            "Colab request to {url} {kind}: {}",
+            sanitize_diagnostic_text(&e.to_string(), MAX_COLAB_DIAG_CHARS)
+        ))
+    })?;
+    let (status, mut tmp, preview_bytes) = stream_bounded_colab_response(url, resp).await?;
     if !status.is_success() {
-        let preview = String::from_utf8_lossy(&raw);
+        let preview = String::from_utf8_lossy(&preview_bytes);
         return Err(ForgeError::WorkerError(format!(
             "Colab worker returned HTTP {status}: {}",
-            preview.chars().take(400).collect::<String>()
+            sanitize_diagnostic_text(&preview, MAX_COLAB_DIAG_CHARS)
         )));
     }
-    serde_json::from_slice(&raw)
-        .map_err(|e| ForgeError::WorkerError(format!("Colab worker sent invalid JSON: {e}")))
+    std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0))?;
+    serde_json::from_reader(std::io::BufReader::new(tmp)).map_err(|e| {
+        ForgeError::WorkerError(format!(
+            "Colab worker sent invalid JSON: {}",
+            sanitize_diagnostic_text(&e.to_string(), MAX_COLAB_DIAG_CHARS)
+        ))
+    })
 }
 
 /// Decodes up to 23 `data.stems` entries from a worker reply into `output_dir/colab_<stem>.wav`.
-fn write_stems(reply: &Value, output_dir: &Path) -> Result<StemBundle> {
-    let stems = reply.pointer("/data/stems").and_then(Value::as_object);
+fn write_stems(reply: &mut Value, output_dir: &Path) -> Result<StemBundle> {
+    let mut stems = reply
+        .pointer_mut("/data/stems")
+        .and_then(Value::as_object_mut)
+        .map(std::mem::take);
+    let mut remaining_budget = MAX_COLAB_TOTAL_DECODED_BYTES;
     let mut bundle = StemBundle::default();
     let slots: [(&str, &mut Option<PathBuf>); 23] = [
         ("vocals", &mut bundle.vocals),
@@ -504,11 +653,16 @@ fn write_stems(reply: &Value, output_dir: &Path) -> Result<StemBundle> {
         ("cymbals", &mut bundle.cymbals),
     ];
     for (key, slot) in slots {
-        let Some(b64) = stems.and_then(|s| s.get(key)).and_then(Value::as_str) else {
+        let Some(Value::String(b64)) = stems.as_mut().and_then(|s| s.remove(key)) else {
             continue;
         };
         let path = output_dir.join(format!("colab_{key}.wav"));
-        *slot = Some(decode_b64_to_path(b64, &path, &format!("stem '{key}'"))?);
+        *slot = Some(decode_b64_to_path_bounded(
+            &b64,
+            &path,
+            &format!("stem '{key}'"),
+            &mut remaining_budget,
+        )?);
     }
     Ok(bundle)
 }
@@ -678,5 +832,58 @@ mod tests {
         let saved_mid = decode_b64_to_path(&good_mid_b64, &dir.path().join("ok.mid"), "midi")
             .expect("valid MThd header should pass");
         assert!(saved_mid.is_file());
+    }
+
+    #[test]
+    fn decode_b64_to_path_enforces_per_artifact_and_aggregate_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_wav =
+            base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\x00\x00\x00WAVEfmt ");
+        let mut small_budget = 8_usize;
+        let err = decode_b64_to_path_bounded(
+            &good_wav,
+            &dir.path().join("over.wav"),
+            "stem",
+            &mut small_budget,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert!(!dir.path().join("over.wav").exists());
+
+        let mut exact_budget = 16_usize;
+        let saved = decode_b64_to_path_bounded(
+            &good_wav,
+            &dir.path().join("fit.wav"),
+            "stem",
+            &mut exact_budget,
+        )
+        .expect("exact 16-byte WAV should pass");
+        assert!(saved.is_file());
+        assert_eq!(exact_budget, 0);
+    }
+
+    #[test]
+    fn sanitize_diagnostic_text_neutralizes_controls_and_truncates() {
+        let dirty = "ok\r\nforged: line\x1b[31mred\u{2028}next\u{202E}bidi";
+        let clean = sanitize_diagnostic_text(dirty, 128);
+        assert!(!clean.chars().any(|c| c.is_control()), "{clean:?}");
+        assert!(!clean.contains('\u{2028}') && !clean.contains('\u{202E}'));
+        assert!(clean.contains("\\r\\n"), "{clean:?}");
+        assert!(clean.contains("\\u{1b}"), "{clean:?}");
+
+        let clipped = sanitize_diagnostic_text("abcdef", 4);
+        assert_eq!(clipped, "abcd [truncated]");
+    }
+
+    #[test]
+    fn extract_warnings_caps_count_and_sanitizes_control_chars() {
+        let mut items = Vec::new();
+        for i in 0..(MAX_COLAB_WARNINGS + 5) {
+            items.push(json!(format!("w{i}\n\x1b[0m")));
+        }
+        let reply = json!({ "data": { "warnings": items } });
+        let out = extract_warnings(&reply);
+        assert_eq!(out.len(), MAX_COLAB_WARNINGS);
+        assert!(out[0].contains("\\n\\u{1b}"), "{out:?}");
     }
 }

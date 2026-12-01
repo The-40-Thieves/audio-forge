@@ -1421,10 +1421,10 @@ fn load_sandboxed_daw_project(
 
 fn tool_daw_inspect(args: &Value, sandbox: &PathSandbox) -> Result<ToolOutput, ForgeError> {
     let project_path = path_arg(args, "project", sandbox)?;
-    let (proj, cache, missing_clips) = load_sandboxed_daw_project(&project_path, sandbox, false)?;
-    let engine = forge_engine::ObjectOrientedEngine::compile(&proj, &cache);
-    let summary =
-        serde_json::to_value(proj.inspect_summary(engine.total_pdc_samples(), missing_clips))?;
+    let (proj, _cache, missing_clips) = load_sandboxed_daw_project(&project_path, sandbox, false)?;
+    let summary = serde_json::to_value(
+        proj.inspect_summary(proj.compute_total_pdc_samples(), missing_clips),
+    )?;
     Ok(summary.into())
 }
 

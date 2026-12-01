@@ -93,8 +93,10 @@ impl AudioBuffer {
                 "Unsupported audio format extension (playlist and unknown containers are rejected)",
             )
         })?;
+        let _ = check_reader_size_limit(&mut reader, &origin)?;
         if has_wav_extension(name) {
-            if let Ok(buf) = Self::load_wav_from_reader(BufReader::new(&mut reader), &origin) {
+            let bounded = reader.by_ref().take(MAX_FFMPEG_INPUT_BYTES + 1);
+            if let Ok(buf) = Self::load_wav_from_reader(BufReader::new(bounded), &origin) {
                 return Ok(buf);
             }
             reader.seek(SeekFrom::Start(0))?;
@@ -123,6 +125,16 @@ impl AudioBuffer {
             return Err(audio_io(
                 origin,
                 format!("Unsupported WAV channel count: {}", spec.channels),
+            ));
+        }
+        let declared_samples = u64::from(reader.len());
+        if declared_samples > crate::MAX_AUDIO_SAMPLES as u64 {
+            return Err(audio_io(
+                origin,
+                format!(
+                    "WAV header declares {declared_samples} samples, exceeding maximum decoded sample budget ({})",
+                    crate::MAX_AUDIO_SAMPLES
+                ),
             ));
         }
         let ch_count = usize::from(spec.channels);
@@ -222,7 +234,7 @@ fn has_wav_extension(name: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
 }
 
-const MAX_FFMPEG_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_FFMPEG_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const FFMPEG_DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 enum SymphoniaDecodeOutcome {
@@ -231,7 +243,7 @@ enum SymphoniaDecodeOutcome {
     Fallback,
 }
 
-fn read_bounded_bytes<R: Read + Seek>(reader: &mut R, origin: &str) -> Result<Vec<u8>> {
+fn check_reader_size_limit<R: Read + Seek>(reader: &mut R, origin: &str) -> Result<u64> {
     let end = reader
         .seek(SeekFrom::End(0))
         .map_err(|e| audio_io(origin, e))?;
@@ -244,7 +256,15 @@ fn read_bounded_bytes<R: Read + Seek>(reader: &mut R, origin: &str) -> Result<Ve
             format!("Input audio exceeds {MAX_FFMPEG_INPUT_BYTES} byte safety limit"),
         ));
     }
-    let mut bytes = Vec::with_capacity(end as usize);
+    Ok(end)
+}
+
+fn read_bounded_bytes<R: Read + Seek>(reader: &mut R, origin: &str) -> Result<Vec<u8>> {
+    let end = check_reader_size_limit(reader, origin)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve(end as usize)
+        .map_err(|e| audio_io(origin, format!("Input buffer allocation failed: {e}")))?;
     reader
         .take(MAX_FFMPEG_INPUT_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -345,6 +365,12 @@ fn decode_with_symphonia(bytes: Vec<u8>, name: &Path) -> SymphoniaDecodeOutcome 
         }
         total_samples += packet_samples;
         for (dst, src) in channels.iter_mut().zip(&packet_planes) {
+            if let Err(err) = dst.try_reserve(src.len()) {
+                return SymphoniaDecodeOutcome::FatalSafety(audio_io(
+                    &origin,
+                    format!("Audio decode buffer allocation failed: {err}"),
+                ));
+            }
             dst.extend(src.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
         }
     }
@@ -424,7 +450,7 @@ fn decode_with_ffmpeg<R: Read>(reader: &mut R, name: &Path) -> Result<AudioBuffe
             "-t",
             "7200",
             "-fs",
-            "536870912",
+            "268435456",
             "-c:a",
             "pcm_f32le",
             &decoded.path().to_string_lossy(),

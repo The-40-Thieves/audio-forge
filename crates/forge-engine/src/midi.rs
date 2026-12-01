@@ -2,6 +2,94 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_COMPILED_MIDI_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CompiledMidiNote {
+    note_id: u64,
+    start_sample: u64,
+    end_sample: u64,
+    pitch: u8,
+    velocity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompiledMidiEvent {
+    sample: u64,
+    is_note_on: bool,
+    note_idx: usize,
+}
+
+/// Pre-indexed timeline MIDI track enabling O(1) amortized sequential playback and
+/// O(log N) seeks without heap allocations on the audio thread.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledMidiTrack {
+    id: u64,
+    notes: Vec<CompiledMidiNote>,
+    prefix_max_end: Vec<u64>,
+    events: Vec<CompiledMidiEvent>,
+}
+
+impl CompiledMidiTrack {
+    /// Compiles and sorts timeline note spans and edge events from `clips`.
+    pub fn compile(clips: &[MidiClip]) -> Self {
+        let mut notes = Vec::new();
+        for clip in clips {
+            let c_start = clip.timeline_start_samples;
+            for note in &clip.notes {
+                let clipped_start = note.start_samples.min(clip.length_samples);
+                let clipped_end = note.end_samples().min(clip.length_samples);
+                if clipped_start < clipped_end {
+                    let start_sample = c_start.saturating_add(clipped_start);
+                    let end_sample = c_start.saturating_add(clipped_end);
+                    if start_sample < end_sample {
+                        notes.push(CompiledMidiNote {
+                            note_id: (clip.id << 32) ^ note.id,
+                            start_sample,
+                            end_sample,
+                            pitch: note.pitch,
+                            velocity: note.velocity,
+                        });
+                    }
+                }
+            }
+        }
+        notes.sort_by_key(|n| (n.start_sample, n.end_sample, n.note_id));
+
+        let mut prefix_max_end = Vec::with_capacity(notes.len());
+        let mut events = Vec::with_capacity(notes.len().saturating_mul(2));
+        let mut running_max = 0_u64;
+        for (note_idx, n) in notes.iter().enumerate() {
+            running_max = running_max.max(n.end_sample);
+            prefix_max_end.push(running_max);
+            events.push(CompiledMidiEvent {
+                sample: n.start_sample,
+                is_note_on: true,
+                note_idx,
+            });
+            events.push(CompiledMidiEvent {
+                sample: n.end_sample,
+                is_note_on: false,
+                note_idx,
+            });
+        }
+        events.sort_by_key(|e| (e.sample, e.is_note_on));
+
+        Self {
+            id: NEXT_COMPILED_MIDI_ID.fetch_add(1, Ordering::Relaxed),
+            notes,
+            prefix_max_end,
+            events,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+}
 
 /// A single MIDI note event inside a [`MidiClip`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,6 +305,9 @@ pub struct PolySynth {
     freq_table: [f64; 128],
     voices: [SynthVoice; MAX_POLY_VOICES],
     cached_preset: Option<SynthPreset>,
+    cached_compiled_id: Option<u64>,
+    cursor_next_pos: Option<u64>,
+    event_cursor: usize,
     atk_step: f64,
     dec_mul: f64,
     sus_level: f64,
@@ -232,6 +323,9 @@ impl PolySynth {
             freq_table: build_midi_freq_table(),
             voices: [SynthVoice::default(); MAX_POLY_VOICES],
             cached_preset: None,
+            cached_compiled_id: None,
+            cursor_next_pos: None,
+            event_cursor: 0,
             atk_step: 0.001,
             dec_mul: 0.999,
             sus_level: 0.75,
@@ -245,6 +339,14 @@ impl PolySynth {
         self.sample_rate = sample_rate.max(8_000.0);
         self.voices = [SynthVoice::default(); MAX_POLY_VOICES];
         self.cached_preset = None;
+        self.cached_compiled_id = None;
+        self.cursor_next_pos = None;
+        self.event_cursor = 0;
+    }
+
+    #[inline]
+    pub fn has_active_voices(&self) -> bool {
+        self.voices.iter().any(|v| v.active)
     }
 
     #[inline]
@@ -394,39 +496,63 @@ impl PolySynth {
         (raw_l, raw_r)
     }
 
-    /// Evaluates active notes in `clips` at `timeline_pos` and renders one stereo sample
-    /// with zero heap allocations.
     #[inline]
-    pub fn render_sample(
-        &mut self,
-        clips: &[MidiClip],
-        preset: SynthPreset,
-        timeline_pos: u64,
-    ) -> (f32, f32) {
-        if clips.is_empty() && !self.voices.iter().any(|v| v.active) {
-            return (0.0, 0.0);
+    fn release_note(&mut self, note_id: u64) {
+        for v in &mut self.voices {
+            if v.active && v.note_id == note_id {
+                v.gate = false;
+            }
         }
+    }
+
+    #[inline]
+    fn seek_compiled_cursor(&mut self, compiled: &CompiledMidiTrack, timeline_pos: u64) {
         for v in &mut self.voices {
             v.prev_gate = v.gate;
             v.gate = false;
         }
-        for clip in clips {
-            let c_start = clip.timeline_start_samples;
-            let c_end = clip.timeline_end_samples();
-            if timeline_pos >= c_start && timeline_pos < c_end {
-                let local = timeline_pos - c_start;
-                for note in &clip.notes {
-                    if local >= note.start_samples && local < note.end_samples() {
-                        let key = (clip.id << 32) ^ note.id;
-                        self.trigger_note(key, note.pitch, note.velocity);
-                    }
-                }
+        let upper = compiled
+            .notes
+            .partition_point(|n| n.start_sample <= timeline_pos);
+        let mut idx = upper;
+        while idx > 0 {
+            idx -= 1;
+            if compiled.prefix_max_end[idx] <= timeline_pos {
+                break;
+            }
+            let note = compiled.notes[idx];
+            if note.end_sample > timeline_pos {
+                self.trigger_note(note.note_id, note.pitch, note.velocity);
             }
         }
-        if !self.voices.iter().any(|v| v.active) {
-            return (0.0, 0.0);
-        }
+        self.event_cursor = compiled
+            .events
+            .partition_point(|e| e.sample <= timeline_pos);
+        self.cached_compiled_id = Some(compiled.id);
+    }
 
+    #[inline]
+    fn step_compiled_cursor(&mut self, compiled: &CompiledMidiTrack, timeline_pos: u64) {
+        for v in &mut self.voices {
+            v.prev_gate = v.gate;
+        }
+        while self.event_cursor < compiled.events.len() {
+            let ev = compiled.events[self.event_cursor];
+            if ev.sample > timeline_pos {
+                break;
+            }
+            self.event_cursor += 1;
+            let note = compiled.notes[ev.note_idx];
+            if ev.is_note_on {
+                self.trigger_note(note.note_id, note.pitch, note.velocity);
+            } else {
+                self.release_note(note.note_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn render_active_voices(&mut self, preset: SynthPreset) -> (f32, f32) {
         self.ensure_preset_coeffs(preset);
         let sr = self.sample_rate;
         let lp_alpha = self.lp_alpha;
@@ -452,5 +578,70 @@ impl PolySynth {
             self.voices[idx] = voice;
         }
         (out_l as f32, out_r as f32)
+    }
+
+    /// Evaluates active notes in `compiled` at `timeline_pos` using the O(1) sequential
+    /// cursor (or O(log N) binary-search seek on jumps/loops) with zero heap allocations.
+    #[inline]
+    pub fn render_sample_compiled(
+        &mut self,
+        compiled: &CompiledMidiTrack,
+        preset: SynthPreset,
+        timeline_pos: u64,
+    ) -> (f32, f32) {
+        if compiled.is_empty() && !self.has_active_voices() {
+            self.cached_compiled_id = Some(compiled.id);
+            self.cursor_next_pos = Some(timeline_pos.saturating_add(1));
+            self.event_cursor = 0;
+            return (0.0, 0.0);
+        }
+        if self.cached_compiled_id == Some(compiled.id)
+            && self.cursor_next_pos == Some(timeline_pos)
+        {
+            self.step_compiled_cursor(compiled, timeline_pos);
+        } else {
+            self.seek_compiled_cursor(compiled, timeline_pos);
+        }
+        self.cursor_next_pos = Some(timeline_pos.saturating_add(1));
+        if !self.has_active_voices() {
+            return (0.0, 0.0);
+        }
+        self.render_active_voices(preset)
+    }
+
+    /// Evaluates active notes in `clips` at `timeline_pos` and renders one stereo sample
+    /// with zero heap allocations.
+    #[inline]
+    pub fn render_sample(
+        &mut self,
+        clips: &[MidiClip],
+        preset: SynthPreset,
+        timeline_pos: u64,
+    ) -> (f32, f32) {
+        self.cursor_next_pos = None;
+        if clips.is_empty() && !self.has_active_voices() {
+            return (0.0, 0.0);
+        }
+        for v in &mut self.voices {
+            v.prev_gate = v.gate;
+            v.gate = false;
+        }
+        for clip in clips {
+            let c_start = clip.timeline_start_samples;
+            let c_end = clip.timeline_end_samples();
+            if timeline_pos >= c_start && timeline_pos < c_end {
+                let local = timeline_pos - c_start;
+                for note in &clip.notes {
+                    if local >= note.start_samples && local < note.end_samples() {
+                        let key = (clip.id << 32) ^ note.id;
+                        self.trigger_note(key, note.pitch, note.velocity);
+                    }
+                }
+            }
+        }
+        if !self.has_active_voices() {
+            return (0.0, 0.0);
+        }
+        self.render_active_voices(preset)
     }
 }
