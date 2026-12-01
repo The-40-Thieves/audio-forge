@@ -9,12 +9,9 @@ on:
   # performance analysis in order to generate initial data.
   workflow_dispatch:
 
-# Nothing in this workflow gets an OIDC token by default. Only the `codspeed`
-# job below asks for `id-token: write`, because CodSpeedHQ/action measures the
-# benchmarks and uploads the results in a single step and uses OIDC to
-# authenticate that upload. GitHub permissions can't be granted per step, so
-# the build (which runs every build script and proc macro in the dependency
-# graph) happens in a separate `build` job that has no OIDC access.
+# Nothing in this workflow gets an OIDC token by default. Only trusted non-PR runs
+# upload results to CodSpeed using `id-token: write`. Pull-request benchmarks run
+# without OIDC access so PR code never touches an OIDC token channel.
 permissions:
   contents: read
 
@@ -54,14 +51,46 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  codspeed:
-    name: Run benchmarks
+  codspeed-pr:
+    name: Run PR benchmarks (no OIDC)
     needs: build
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write # for OpenID Connect authentication with CodSpeed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup rust toolchain and cargo-codspeed binary
+        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          channel: stable
+          cache: false
+          bins: cargo-codspeed
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: codspeed-bins
+
+      - name: Unpack and execute PR benchmarks without OIDC
+        run: |
+          tar -xf codspeed-bins.tar && rm codspeed-bins.tar
+          cargo codspeed run -p forge-dsp -p forge-vocal -p forge-theory -p forge-engine
+
+  codspeed:
+    name: Run benchmarks
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # for OpenID Connect authentication with CodSpeed on trusted refs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

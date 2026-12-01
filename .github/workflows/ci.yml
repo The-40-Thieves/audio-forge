@@ -121,6 +121,14 @@ jobs:
     name: cargo audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_AUDIT_TAG: cargo-audit/v0.23.0
+      CARGO_AUDIT_ASSET: cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+      CARGO_DENY_VERSION: 0.22.2
+      CARGO_DENY_ASSET: cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+      CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,13 +136,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-        with:
-          tool: cargo-audit,cargo-deny
-      # Fails on vulnerabilities; unmaintained/unsound warnings are reported but do not fail.
-      - run: cargo audit
-      # Enforces deny.toml (advisories, SPDX license allow-list, bans, git/registry sources).
-      - run: cargo deny -L error check
+      - name: Install and verify cargo-audit and cargo-deny (SHA-256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools/audit tools/deny
+          gh release download "$CARGO_AUDIT_TAG" --repo rustsec/rustsec \
+            --pattern "$CARGO_AUDIT_ASSET" --dir tools
+          gh release download "$CARGO_DENY_VERSION" --repo EmbarkStudios/cargo-deny \
+            --pattern "$CARGO_DENY_ASSET" --dir tools
+          printf '%s  %s\n' \
+            "$CARGO_AUDIT_SHA256" "tools/$CARGO_AUDIT_ASSET" \
+            "$CARGO_DENY_SHA256" "tools/$CARGO_DENY_ASSET" > tools/SHA256SUMS
+          sha256sum -c tools/SHA256SUMS
+          tar -xzf "tools/$CARGO_AUDIT_ASSET" -C tools/audit
+          tar -xzf "tools/$CARGO_DENY_ASSET" -C tools/deny
+          audit_bin="$(find "$PWD/tools/audit" -type f -name cargo-audit | head -n1)"
+          deny_bin="$(find "$PWD/tools/deny" -type f -name cargo-deny | head -n1)"
+          test -f "$audit_bin"
+          test -f "$deny_bin"
+          chmod +x "$audit_bin" "$deny_bin"
+          # Fails on vulnerabilities; unmaintained/unsound warnings are reported but do not fail.
+          "$audit_bin" audit
+          # Enforces deny.toml (advisories, SPDX license allow-list, bans, git/registry sources).
+          "$deny_bin" -L error check
+          rm -rf tools
 
   python:
     name: python (ruff + Z3 proofs)

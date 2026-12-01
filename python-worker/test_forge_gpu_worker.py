@@ -1430,6 +1430,37 @@ class Frontier2026AndMainTests(TestCase):
                 parsed = json.loads(buf.getvalue().strip())
                 self.assertIsInstance(parsed, dict)
 
+    def test_colab_notebook_enforces_pinned_checkout_and_frozen_uv_lock(self) -> None:
+        nb_path = (
+            Path(__file__).resolve().parent.parent
+            / "notebooks"
+            / "ForgeAudio_Colab_A100_Worker.ipynb"
+        )
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cells = nb["cells"]
+        self.assertGreaterEqual(len(cells), 3)
+        setup_src = "".join(cells[1]["source"])
+        worker_src = "".join(cells[2]["source"])
+
+        self.assertNotIn("!pip", setup_src)
+        self.assertNotIn("git pull", setup_src)
+        self.assertNotIn("pyngrok", setup_src)
+        self.assertIn("[0-9a-f]{40}", setup_src)
+        self.assertIn("uv=={UV_VERSION}", setup_src)
+        self.assertIn("0.11.7", setup_src)
+        self.assertIn("--frozen", setup_src)
+        self.assertIn("--extra", setup_src)
+        self.assertIn("colab", setup_src)
+        self.assertIn("FORGE_COLAB_API_TOKEN", setup_src)
+        self.assertNotIn("audio_b64", setup_src)
+
+        marker_pos = worker_src.find("VERIFIED_MARKER")
+        token_pos = worker_src.find("FORGE_COLAB_API_TOKEN")
+        self.assertGreater(marker_pos, -1)
+        self.assertGreater(token_pos, marker_pos)
+        self.assertIn("rev-parse", worker_src)
+        self.assertIn(".venv", worker_src)
+
 
 if __name__ == "__main__":
     main()
