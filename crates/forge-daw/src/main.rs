@@ -310,6 +310,21 @@ impl ForgeDawApp {
         }
     }
 
+    pub(crate) fn project_dir(&self) -> Option<PathBuf> {
+        let proj = PathBuf::from(self.project_path_buf.trim());
+        proj.parent()
+            .filter(|p| !p.as_os_str().is_empty() && *p != std::path::Path::new("."))
+            .map(PathBuf::from)
+    }
+
+    pub(crate) fn normalize_media_path(&self, disk_path: &std::path::Path) -> PathBuf {
+        forge_engine::normalize_project_media_path(disk_path, self.project_dir().as_deref())
+    }
+
+    pub(crate) fn resolve_media_path(&self, source_path: &std::path::Path) -> PathBuf {
+        forge_engine::resolve_project_media_path(source_path, self.project_dir().as_deref())
+    }
+
     pub(crate) fn project_media_dir(&self) -> PathBuf {
         let proj = PathBuf::from(self.project_path_buf.trim());
         let parent = proj
@@ -350,13 +365,16 @@ impl ForgeDawApp {
             let id = self.project.alloc_id();
             let media_dir = self.project_media_dir();
             let _ = std::fs::create_dir_all(&media_dir);
-            let path = media_dir.join(format!("demo_am7_{id}.wav"));
-            if buf.save_wav(&path, 24).is_ok() {
-                let _ = self.cache.load_clip_for_rate(&path, sr);
+            let disk_path = media_dir.join(format!("demo_am7_{id}.wav"));
+            let stored_path = self.normalize_media_path(&disk_path);
+            if buf.save_wav(&disk_path, 24).is_ok() {
+                let _ =
+                    self.cache
+                        .load_clip_from_path_for_rate(stored_path.clone(), &disk_path, sr);
             } else {
-                self.cache.insert_memory_clip(path.clone(), buf);
+                self.cache.insert_memory_clip(stored_path.clone(), buf);
             }
-            let mut obj = AudioObject::new(id, "Demo Am7 Groove", path, frames as u64);
+            let mut obj = AudioObject::new(id, "Demo Am7 Groove", stored_path, frames as u64);
             obj.timeline_start_samples = self.playhead_samples();
             obj.fade_in_samples = u64::from(sr) / 20;
             obj.fade_out_samples = u64::from(sr) / 10;
@@ -451,6 +469,7 @@ impl ForgeDawApp {
         };
         let job_id = self.project.alloc_id();
         let out_dir = unique_job_media_dir(&self.project_media_dir(), "stems", obj_id, job_id);
+        let disk_src = self.resolve_media_path(&src_path);
         let proj_sr = self.project.sample_rate;
         let (tx, rx) = std::sync::mpsc::channel();
         self.stem_split_rx = Some(rx);
@@ -460,7 +479,7 @@ impl ForgeDawApp {
             (cfg.stems, cfg.quality, cfg.dereverb) =
                 (6, forge_worker::SeparationQuality::Studio, true);
             let res = stage_selected_object_wav(
-                &src_path,
+                &disk_src,
                 &out_dir,
                 proj_sr,
                 src_offset,
@@ -476,6 +495,51 @@ impl ForgeDawApp {
         });
     }
 
+    fn apply_stem_split_result(&mut self, start_pos: u64, report: forge_worker::SeparationReport) {
+        let prev = self.project.clone();
+        let target_sr = self.project.sample_rate;
+        let (mut added, mut failed) = (0_usize, 0_usize);
+        for (label, maybe_path) in report.bundle.audio_stems() {
+            let Some(stem_path) = maybe_path else {
+                continue;
+            };
+            let stored_path = self.normalize_media_path(stem_path);
+            match self
+                .cache
+                .load_clip_from_path_for_rate(stored_path.clone(), stem_path, target_sr)
+            {
+                Ok(buf) => {
+                    let len = buf.num_frames() as u64;
+                    let tr_idx = self.project.tracks.len();
+                    self.project.add_track(format!("Stem: {label}"));
+                    let id = self.project.alloc_id();
+                    let mut obj = AudioObject::new(id, label, stored_path, len);
+                    obj.timeline_start_samples = start_pos;
+                    self.project.tracks[tr_idx].objects.push(obj);
+                    added += 1;
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        if added > 0 {
+            self.commit_project_change(prev);
+        }
+        self.status_line = if failed > 0 {
+            format!(
+                "Stem split complete ({}, {} stems imported, {} failed to load)",
+                report.backend.as_str(),
+                added,
+                failed
+            )
+        } else {
+            format!(
+                "Stem split complete ({}, {} stems imported)",
+                report.backend.as_str(),
+                added
+            )
+        };
+    }
+
     fn poll_stem_split_result(&mut self) {
         let Some(ref rx) = self.stem_split_rx else {
             return;
@@ -483,46 +547,7 @@ impl ForgeDawApp {
         match rx.try_recv() {
             Ok(Ok((start_pos, report))) => {
                 self.stem_split_rx = None;
-                let prev = self.project.clone();
-                let target_sr = self.project.sample_rate;
-                let mut added = 0_usize;
-                let mut failed = 0_usize;
-                for (label, maybe_path) in report.bundle.audio_stems() {
-                    if let Some(stem_path) = maybe_path {
-                        match self.cache.load_clip_for_rate(stem_path, target_sr) {
-                            Ok(buf) => {
-                                let len = buf.num_frames() as u64;
-                                let tr_idx = self.project.tracks.len();
-                                self.project.add_track(format!("Stem: {label}"));
-                                let id = self.project.alloc_id();
-                                let mut obj = AudioObject::new(id, label, stem_path.clone(), len);
-                                obj.timeline_start_samples = start_pos;
-                                self.project.tracks[tr_idx].objects.push(obj);
-                                added += 1;
-                            }
-                            Err(_) => {
-                                failed += 1;
-                            }
-                        }
-                    }
-                }
-                if added > 0 {
-                    self.commit_project_change(prev);
-                }
-                self.status_line = if failed > 0 {
-                    format!(
-                        "Stem split complete ({}, {} stems imported, {} failed to load)",
-                        report.backend.as_str(),
-                        added,
-                        failed
-                    )
-                } else {
-                    format!(
-                        "Stem split complete ({}, {} stems imported)",
-                        report.backend.as_str(),
-                        added
-                    )
-                };
+                self.apply_stem_split_result(start_pos, report);
             }
             Ok(Err(err)) => {
                 self.stem_split_rx = None;
@@ -567,6 +592,7 @@ impl ForgeDawApp {
             return;
         };
         let (src_path, start_smp, src_offset, obj_len, time_stretch, pitch_st) = found;
+        let disk_src = self.resolve_media_path(&src_path);
         let job_id = self.project.alloc_id();
         let out_dir = unique_job_media_dir(&self.project_media_dir(), "ai_studio", obj_id, job_id);
         let bpm_hint = self.project.bpm;
@@ -577,7 +603,7 @@ impl ForgeDawApp {
         self.status_line = format!("Running AI Studio: {job_label}...");
         std::thread::spawn(move || {
             let outcome = stage_selected_object_wav(
-                &src_path,
+                &disk_src,
                 &out_dir,
                 proj_sr,
                 src_offset,
@@ -649,6 +675,51 @@ impl ForgeDawApp {
         self.status_line = "Applied AI De-Fizz preset to selected object".to_string();
     }
 
+    fn apply_ai_produced_stem(&mut self, outcome: AiJobOutcome) {
+        let AiJobOutcome::ProducedStem {
+            track_title,
+            obj_name,
+            path,
+            start_samples,
+            length_samples,
+            time_stretch,
+            pitch_semitones,
+            summary,
+        } = outcome
+        else {
+            return;
+        };
+        let target_sr = self.project.sample_rate;
+        let stored_path = self.normalize_media_path(&path);
+        match self
+            .cache
+            .load_clip_from_path_for_rate(stored_path.clone(), &path, target_sr)
+        {
+            Ok(buf) => {
+                let prev = self.project.clone();
+                let tr_idx = self.project.tracks.len();
+                self.project.add_track(track_title);
+                let id = self.project.alloc_id();
+                let eff_stretch = f64::from(time_stretch.clamp(0.5, 2.0));
+                let max_timeline =
+                    ((buf.num_frames() as f64) / eff_stretch).round().max(1.0) as u64;
+                let bounded_len = length_samples.max(1).min(max_timeline);
+                let mut obj = AudioObject::new(id, obj_name, stored_path, bounded_len);
+                obj.timeline_start_samples = start_samples;
+                obj.source_offset_samples = 0;
+                obj.time_stretch = time_stretch;
+                obj.pitch_semitones = pitch_semitones;
+                self.project.tracks[tr_idx].objects.push(obj);
+                self.selected_track_idx = tr_idx;
+                self.selected_object_id = Some(id);
+                self.commit_project_change(prev);
+                self.ai_audit_summary = summary.clone();
+                self.status_line = summary;
+            }
+            Err(err) => self.status_line = format!("Failed to import AI result: {err}"),
+        }
+    }
+
     fn poll_ai_job_result(&mut self) {
         let Some(ref rx) = self.ai_job_rx else {
             return;
@@ -675,45 +746,7 @@ impl ForgeDawApp {
                         self.ai_audit_summary = summary.clone();
                         self.status_line = summary;
                     }
-                    AiJobOutcome::ProducedStem {
-                        track_title,
-                        obj_name,
-                        path,
-                        start_samples,
-                        length_samples,
-                        time_stretch,
-                        pitch_semitones,
-                        summary,
-                    } => {
-                        let target_sr = self.project.sample_rate;
-                        match self.cache.load_clip_for_rate(&path, target_sr) {
-                            Ok(buf) => {
-                                let prev = self.project.clone();
-                                let tr_idx = self.project.tracks.len();
-                                self.project.add_track(track_title);
-                                let id = self.project.alloc_id();
-                                let eff_stretch = f64::from(time_stretch.clamp(0.5, 2.0));
-                                let max_timeline =
-                                    ((buf.num_frames() as f64) / eff_stretch).round().max(1.0)
-                                        as u64;
-                                let bounded_len = length_samples.max(1).min(max_timeline);
-                                let mut obj = AudioObject::new(id, obj_name, path, bounded_len);
-                                obj.timeline_start_samples = start_samples;
-                                obj.source_offset_samples = 0;
-                                obj.time_stretch = time_stretch;
-                                obj.pitch_semitones = pitch_semitones;
-                                self.project.tracks[tr_idx].objects.push(obj);
-                                self.selected_track_idx = tr_idx;
-                                self.selected_object_id = Some(id);
-                                self.commit_project_change(prev);
-                                self.ai_audit_summary = summary.clone();
-                                self.status_line = summary;
-                            }
-                            Err(err) => {
-                                self.status_line = format!("Failed to import AI result: {err}");
-                            }
-                        }
-                    }
+                    stem @ AiJobOutcome::ProducedStem { .. } => self.apply_ai_produced_stem(stem),
                 }
             }
             Ok(Err(err)) => {

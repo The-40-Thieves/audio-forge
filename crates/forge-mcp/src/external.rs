@@ -16,10 +16,10 @@ use forge_reaper::{ReleaseMetadata, write_distrokid_metadata};
 use forge_worker::{
     DrumHit, F0TrackFrame, F0TrackResult, MidiTranscribeResult, NeuralDenoiseResult,
     NeuralRestoreResult, QualityEvalResult, SeparationConfig, SeparationReport, VocalRescueResult,
-    evaluate_quality_hybrid, index_drum_sample_library, neural_restore_hybrid,
+    evaluate_quality_hybrid_in_root, index_drum_sample_library, neural_restore_hybrid_in_root,
     render_drum_sample_layer, resolve_default_local_worker, run_local_f0_track,
-    run_local_neural_denoise, run_local_transcribe_midi, separate_stems, track_beats_hybrid,
-    vocal_rescue_hybrid,
+    run_local_neural_denoise, run_local_transcribe_midi, separate_stems,
+    track_beats_hybrid_in_root, vocal_rescue_hybrid_in_root,
 };
 use std::fs::File;
 use std::io::{self, Write};
@@ -121,6 +121,12 @@ struct StagedWorkerIo {
     staged_out: PathBuf,
 }
 
+impl StagedWorkerIo {
+    fn stage_root(&self) -> &Path {
+        self._stage.path()
+    }
+}
+
 fn prepare_staged_io(
     sandbox: &PathSandbox,
     input: &Path,
@@ -181,7 +187,11 @@ pub fn separate_stems_checked(
     config: &SeparationConfig,
 ) -> Result<SeparationReport, ForgeError> {
     let io = prepare_staged_io(sandbox, input, stems_dir)?;
-    let mut report = separate_stems(&io.staged_in, &io.staged_out, config)?;
+    let mut cfg = config.clone();
+    if let Some(worker) = cfg.local_worker.as_mut() {
+        worker.worker_roots.push(io.stage_root().to_path_buf());
+    }
+    let mut report = separate_stems(&io.staged_in, &io.staged_out, &cfg)?;
     commit_bundle(sandbox, &io.staged_out, &io.output_dir, &mut report.bundle)?;
     Ok(report)
 }
@@ -197,8 +207,8 @@ pub fn neural_denoise_checked(
     attenuation_limit_db: Option<f64>,
     timeout: Duration,
 ) -> Result<NeuralDenoiseResult, ForgeError> {
-    let worker = resolve_default_local_worker()?;
     let io = prepare_staged_io(sandbox, input, output_dir)?;
+    let worker = resolve_default_local_worker()?.with_worker_root(io.stage_root());
     let mut res = run_local_neural_denoise(
         &worker,
         &io.staged_in,
@@ -223,7 +233,8 @@ pub fn neural_restore_checked(
     timeout: Duration,
 ) -> Result<NeuralRestoreResult, ForgeError> {
     let io = prepare_staged_io(sandbox, input, output_dir)?;
-    let mut res = neural_restore_hybrid(
+    let mut res = neural_restore_hybrid_in_root(
+        io.stage_root(),
         &io.staged_in,
         &io.staged_out,
         backend,
@@ -250,7 +261,8 @@ pub fn vocal_rescue_checked(
 ) -> Result<VocalRescueResult, ForgeError> {
     let io = prepare_staged_io(sandbox, input, output_dir)?;
     let staged_ref = stage_optional_ref(sandbox, &io.stage_ref_dir, reference_voice)?;
-    let mut res = vocal_rescue_hybrid(
+    let mut res = vocal_rescue_hybrid_in_root(
+        io.stage_root(),
         &io.staged_in,
         &io.staged_out,
         backend,
@@ -274,7 +286,7 @@ pub fn beat_track_checked(
 ) -> Result<BeatGridReport, ForgeError> {
     let stage = tempfile::tempdir()?;
     let staged_in = stage_in(sandbox, input, stage.path())?;
-    track_beats_hybrid(&staged_in, hint_bpm, backend, timeout)
+    track_beats_hybrid_in_root(stage.path(), &staged_in, hint_bpm, backend, timeout)
 }
 
 /// Evaluates perceptual audio quality (`Audiobox Aesthetics` / `SingMOS` / proxy) from private
@@ -294,7 +306,14 @@ pub fn evaluate_quality_checked(
     std::fs::create_dir_all(&ref_dir)?;
     let staged_in = stage_in(sandbox, input, &in_dir)?;
     let staged_ref = stage_optional_ref(sandbox, &ref_dir, reference)?;
-    evaluate_quality_hybrid(&staged_in, staged_ref.as_deref(), vocal, backend, timeout)
+    evaluate_quality_hybrid_in_root(
+        stage.path(),
+        &staged_in,
+        staged_ref.as_deref(),
+        vocal,
+        backend,
+        timeout,
+    )
 }
 
 /// Runs polyphonic audio-to-MIDI transcription (`basic-pitch`) inside a private staging
@@ -305,8 +324,8 @@ pub fn transcribe_midi_checked(
     output_dir: &Path,
     timeout: Duration,
 ) -> Result<MidiTranscribeResult, ForgeError> {
-    let worker = resolve_default_local_worker()?;
     let io = prepare_staged_io(sandbox, input, output_dir)?;
+    let worker = resolve_default_local_worker()?.with_worker_root(io.stage_root());
     let mut res = run_local_transcribe_midi(&worker, &io.staged_in, &io.staged_out, timeout)?;
     res.midi = commit_staged_named(sandbox, &io, &res.midi, "MIDI")?;
     Ok(res)
@@ -377,6 +396,7 @@ pub fn f0_track_checked(
         return rust_f0_track_fallback(&staged_in, hop_secs, Vec::new());
     }
     match resolve_default_local_worker()
+        .map(|w| w.with_worker_root(stage.path()))
         .and_then(|worker| run_local_f0_track(&worker, &staged_in, backend, hop_secs, timeout))
     {
         Ok(res) => Ok(res),
@@ -562,6 +582,132 @@ mod tests {
             res.warnings.iter().any(|w| w.contains("fixed 0.0200s hop")),
             "expected hop override warning, got {:?}",
             res.warnings
+        );
+    }
+
+    fn python_launcher_with_mcp_root(mcp_root: &Path) -> forge_worker::LocalWorkerCommand {
+        let project = Path::new(forge_worker::BUILD_SOURCE_ROOT).join("python-worker");
+        let script = project.join("forge_gpu_worker.py");
+        let py_bin = ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+        let (program, mut args): (std::ffi::OsString, Vec<std::ffi::OsString>) = match py_bin {
+            Some(bin) => (bin.into(), Vec::new()),
+            None => (
+                "uv".into(),
+                vec![
+                    "run".into(),
+                    "--no-sync".into(),
+                    "--project".into(),
+                    project.into_os_string(),
+                    "python".into(),
+                ],
+            ),
+        };
+        args.extend([
+            "-c".into(),
+            "import os, runpy, sys; os.environ['FORGE_MCP_ROOT']=sys.argv[1]; sys.argv=sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')".into(),
+            mcp_root.as_os_str().to_os_string(),
+            script.into_os_string(),
+        ]);
+        forge_worker::LocalWorkerCommand {
+            program,
+            args,
+            worker_roots: Vec::new(),
+        }
+    }
+
+    fn setup_mcp_worker_test_dirs() -> (tempfile::TempDir, tempfile::TempDir, PathSandbox) {
+        let (sandbox_dir, outside_dir) = (
+            tempfile::tempdir().expect("sandbox"),
+            tempfile::tempdir().expect("outside"),
+        );
+        let sandbox = PathSandbox::new([sandbox_dir.path().to_path_buf()]).expect("sb");
+        let wav = AudioBuffer::from_channels(vec![vec![0.1; 4_800]; 2], 48_000).expect("buf");
+        wav.save_wav(sandbox_dir.path().join("in.wav"), 24)
+            .expect("in");
+        wav.save_wav(sandbox_dir.path().join("ref.wav"), 24)
+            .expect("ref");
+        wav.save_wav(outside_dir.path().join("ext.wav"), 24)
+            .expect("ext");
+        (sandbox_dir, outside_dir, sandbox)
+    }
+
+    fn assert_restore_and_eval_in_stage(
+        sandbox: &PathSandbox,
+        sandbox_dir: &Path,
+        io: &StagedWorkerIo,
+        staged_ref: &Path,
+        allowed: &forge_worker::LocalWorkerCommand,
+    ) {
+        let rst = forge_worker::run_local_neural_restore(
+            allowed,
+            &io.staged_in,
+            &io.staged_out,
+            "exciter",
+            None,
+            None,
+            Duration::from_secs(20),
+        )
+        .expect("staged restore should succeed with stage worker_root");
+        let committed =
+            commit_staged_named(sandbox, io, &rst.restored, "restored").expect("commit");
+        assert!(committed.starts_with(sandbox_dir) && committed.is_file());
+        let eval = forge_worker::run_local_evaluate_quality(
+            allowed,
+            &io.staged_in,
+            Some(staged_ref),
+            false,
+            "acoustic-proxy",
+            Duration::from_secs(20),
+        )
+        .expect("staged evaluate with reference should succeed");
+        assert_eq!(eval.backend, "acoustic-proxy");
+    }
+
+    #[test]
+    fn staged_local_worker_honors_stage_root_with_mcp_root_set() {
+        let (_sandbox_dir, outside_dir, sandbox) = setup_mcp_worker_test_dirs();
+        let in_wav = sandbox.resolve("in.wav").expect("resolve in");
+        let ref_wav = sandbox.resolve("ref.wav").expect("resolve ref");
+        let sb_root = in_wav.parent().expect("sandbox root").to_path_buf();
+        let io = prepare_staged_io(&sandbox, &in_wav, &sb_root.join("out")).expect("stage");
+        let staged_ref = stage_optional_ref(&sandbox, &io.stage_ref_dir, Some(&ref_wav))
+            .expect("stage ref")
+            .expect("some ref");
+
+        let unallowed = python_launcher_with_mcp_root(&sb_root);
+        let err = forge_worker::run_local_neural_restore(
+            &unallowed,
+            &io.staged_in,
+            &io.staged_out,
+            "exciter",
+            None,
+            None,
+            Duration::from_secs(20),
+        )
+        .expect_err("without FORGE_WORKER_ROOT, FORGE_MCP_ROOT must reject private staging");
+        assert!(err.to_string().contains("escapes configured worker root"));
+
+        let allowed = unallowed.with_worker_root(io.stage_root());
+        assert_restore_and_eval_in_stage(&sandbox, &sb_root, &io, &staged_ref, &allowed);
+
+        let ext_err = forge_worker::run_local_evaluate_quality(
+            &allowed,
+            &io.staged_in,
+            Some(&outside_dir.path().join("ext.wav")),
+            false,
+            "acoustic-proxy",
+            Duration::from_secs(20),
+        )
+        .expect_err("outside reference must still be rejected");
+        assert!(
+            ext_err
+                .to_string()
+                .contains("escapes configured worker root")
         );
     }
 }

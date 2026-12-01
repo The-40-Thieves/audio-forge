@@ -215,45 +215,58 @@ pub fn resample_buffer_linear(buf: &AudioBuffer, target_sr: u32) -> Result<Audio
 pub struct ClipCache {
     clips: HashMap<PathBuf, Arc<AudioBuffer>>,
     peaks: HashMap<PathBuf, Arc<WaveformPeaks>>,
+    generation: u64,
 }
 
 impl ClipCache {
+    /// Monotonic counter incremented whenever a clip buffer is inserted or replaced.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn store_clip(&mut self, key: PathBuf, buf: Arc<AudioBuffer>) -> Arc<AudioBuffer> {
+        let peaks = Arc::new(WaveformPeaks::from_buffer(&buf, 256));
+        self.clips.insert(key.clone(), Arc::clone(&buf));
+        self.peaks.insert(key, peaks);
+        self.generation = self.generation.wrapping_add(1);
+        buf
+    }
+
     /// Loads a WAV/audio file from disk (or returns cached buffer) and computes waveform peaks.
     pub fn load_clip(&mut self, path: &Path) -> Result<Arc<AudioBuffer>> {
         if let Some(existing) = self.clips.get(path) {
             return Ok(Arc::clone(existing));
         }
         let buf = Arc::new(AudioBuffer::load(path)?);
-        let peaks = Arc::new(WaveformPeaks::from_buffer(&buf, 256));
-        self.clips.insert(path.to_path_buf(), Arc::clone(&buf));
-        self.peaks.insert(path.to_path_buf(), peaks);
-        Ok(buf)
+        Ok(self.store_clip(path.to_path_buf(), buf))
+    }
+
+    /// Loads a WAV/audio file from `disk_path`, resamples to `target_sr`, and stores it under `cache_key`.
+    pub fn load_clip_from_path_for_rate(
+        &mut self,
+        cache_key: PathBuf,
+        disk_path: &Path,
+        target_sr: u32,
+    ) -> Result<Arc<AudioBuffer>> {
+        if let Some(existing) = self.clips.get(&cache_key)
+            && existing.sample_rate == target_sr
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let raw = AudioBuffer::load(disk_path)?;
+        let converted = forge_dsp::resample_buffer_sinc(&raw, target_sr)?;
+        Ok(self.store_clip(cache_key, Arc::new(converted)))
     }
 
     /// Loads a WAV/audio file from disk and resamples it to `target_sr` if its native rate differs,
     /// guaranteeing pitch, playback speed, and timeline object duration match the project clock.
     pub fn load_clip_for_rate(&mut self, path: &Path, target_sr: u32) -> Result<Arc<AudioBuffer>> {
-        if let Some(existing) = self.clips.get(path)
-            && existing.sample_rate == target_sr
-        {
-            return Ok(Arc::clone(existing));
-        }
-        let raw = AudioBuffer::load(path)?;
-        let converted = forge_dsp::resample_buffer_sinc(&raw, target_sr)?;
-        let buf = Arc::new(converted);
-        let peaks = Arc::new(WaveformPeaks::from_buffer(&buf, 256));
-        self.clips.insert(path.to_path_buf(), Arc::clone(&buf));
-        self.peaks.insert(path.to_path_buf(), peaks);
-        Ok(buf)
+        self.load_clip_from_path_for_rate(path.to_path_buf(), path, target_sr)
     }
 
     /// Inserts an already-constructed in-memory `AudioBuffer` (ideal for tests & synthetic stems).
     pub fn insert_memory_clip(&mut self, path: PathBuf, buf: AudioBuffer) -> Arc<AudioBuffer> {
-        let arc = Arc::new(buf);
-        let peaks = Arc::new(WaveformPeaks::from_buffer(&arc, 256));
-        self.clips.insert(path.clone(), Arc::clone(&arc));
-        self.peaks.insert(path, peaks);
-        arc
+        self.store_clip(path, Arc::new(buf))
     }
 
     pub fn get_clip(&self, path: &Path) -> Option<Arc<AudioBuffer>> {

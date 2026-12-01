@@ -38,19 +38,24 @@ fn env_colab_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn try_local_worker() -> Option<LocalWorkerCommand> {
-    resolve_default_local_worker().ok()
+fn try_local_worker_with_root(worker_root: Option<&Path>) -> Option<LocalWorkerCommand> {
+    let worker = resolve_default_local_worker().ok()?;
+    Some(match worker_root {
+        Some(root) => worker.with_worker_root(root),
+        None => worker,
+    })
 }
 
 /// Restores bandwidth / codecs (`Apollo` / `FlowHigh` / `AudioSR` / `SonicMaster` / `exciter`)
 /// trying local GPU first, then `FORGE_COLAB_WORKER_URL` if configured.
 fn try_local_then_colab<T>(
     task: &str,
+    worker_root: Option<&Path>,
     run_local: impl FnOnce(&LocalWorkerCommand) -> Result<T>,
     run_colab: impl FnOnce(&str) -> Result<T>,
 ) -> Result<T> {
     let mut errs = Vec::new();
-    if let Some(worker) = try_local_worker() {
+    if let Some(worker) = try_local_worker_with_root(worker_root) {
         match run_local(&worker) {
             Ok(res) => return Ok(res),
             Err(e) => errs.push(format!("local_gpu: {e}")),
@@ -79,9 +84,45 @@ pub fn neural_restore_hybrid(
     chunk_secs: Option<f64>,
     timeout: Duration,
 ) -> Result<NeuralRestoreResult> {
+    neural_restore_hybrid_impl(
+        None, input_path, output_dir, backend, prompt, chunk_secs, timeout,
+    )
+}
+
+/// Variant of [`neural_restore_hybrid`] adding `worker_root` to child `FORGE_WORKER_ROOT`.
+pub fn neural_restore_hybrid_in_root(
+    worker_root: &Path,
+    input_path: &Path,
+    output_dir: &Path,
+    backend: &str,
+    prompt: Option<&str>,
+    chunk_secs: Option<f64>,
+    timeout: Duration,
+) -> Result<NeuralRestoreResult> {
+    neural_restore_hybrid_impl(
+        Some(worker_root),
+        input_path,
+        output_dir,
+        backend,
+        prompt,
+        chunk_secs,
+        timeout,
+    )
+}
+
+fn neural_restore_hybrid_impl(
+    worker_root: Option<&Path>,
+    input_path: &Path,
+    output_dir: &Path,
+    backend: &str,
+    prompt: Option<&str>,
+    chunk_secs: Option<f64>,
+    timeout: Duration,
+) -> Result<NeuralRestoreResult> {
     std::fs::create_dir_all(output_dir)?;
     try_local_then_colab(
         "neural restore",
+        worker_root,
         |worker| {
             run_local_neural_restore(
                 worker, input_path, output_dir, backend, prompt, chunk_secs, timeout,
@@ -107,6 +148,7 @@ pub fn denoise_hybrid(
     std::fs::create_dir_all(output_dir)?;
     try_local_then_colab(
         "neural denoise",
+        None,
         |worker| {
             run_local_neural_denoise(
                 worker,
@@ -140,6 +182,7 @@ pub fn transcribe_midi_hybrid(
     std::fs::create_dir_all(output_dir)?;
     try_local_then_colab(
         "MIDI transcription",
+        None,
         |worker| run_local_transcribe_midi(worker, input_path, output_dir, timeout),
         |url| colab::transcribe(url, input_path, output_dir, timeout),
     )
@@ -156,9 +199,57 @@ pub fn vocal_rescue_hybrid(
     de_aspiration: bool,
     timeout: Duration,
 ) -> Result<VocalRescueResult> {
+    vocal_rescue_hybrid_impl(
+        None,
+        input_path,
+        output_dir,
+        backend,
+        reference_voice,
+        dereverb,
+        de_aspiration,
+        timeout,
+    )
+}
+
+/// Variant of [`vocal_rescue_hybrid`] adding `worker_root` to child `FORGE_WORKER_ROOT`.
+#[allow(clippy::too_many_arguments)]
+pub fn vocal_rescue_hybrid_in_root(
+    worker_root: &Path,
+    input_path: &Path,
+    output_dir: &Path,
+    backend: &str,
+    reference_voice: Option<&Path>,
+    dereverb: bool,
+    de_aspiration: bool,
+    timeout: Duration,
+) -> Result<VocalRescueResult> {
+    vocal_rescue_hybrid_impl(
+        Some(worker_root),
+        input_path,
+        output_dir,
+        backend,
+        reference_voice,
+        dereverb,
+        de_aspiration,
+        timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vocal_rescue_hybrid_impl(
+    worker_root: Option<&Path>,
+    input_path: &Path,
+    output_dir: &Path,
+    backend: &str,
+    reference_voice: Option<&Path>,
+    dereverb: bool,
+    de_aspiration: bool,
+    timeout: Duration,
+) -> Result<VocalRescueResult> {
     std::fs::create_dir_all(output_dir)?;
     try_local_then_colab(
         "vocal rescue",
+        worker_root,
         |worker| {
             run_local_vocal_rescue(
                 worker,
@@ -193,10 +284,31 @@ pub fn track_beats_hybrid(
     backend: &str,
     timeout: Duration,
 ) -> Result<BeatGridReport> {
+    track_beats_hybrid_impl(None, input_path, hint_bpm, backend, timeout)
+}
+
+/// Variant of [`track_beats_hybrid`] adding `worker_root` to child `FORGE_WORKER_ROOT`.
+pub fn track_beats_hybrid_in_root(
+    worker_root: &Path,
+    input_path: &Path,
+    hint_bpm: Option<f64>,
+    backend: &str,
+    timeout: Duration,
+) -> Result<BeatGridReport> {
+    track_beats_hybrid_impl(Some(worker_root), input_path, hint_bpm, backend, timeout)
+}
+
+fn track_beats_hybrid_impl(
+    worker_root: Option<&Path>,
+    input_path: &Path,
+    hint_bpm: Option<f64>,
+    backend: &str,
+    timeout: Duration,
+) -> Result<BeatGridReport> {
     let mut warnings = Vec::new();
     let allow_worker = !matches!(backend, "rust" | "pure_rust_onset");
     if allow_worker {
-        if let Some(worker) = try_local_worker() {
+        if let Some(worker) = try_local_worker_with_root(worker_root) {
             match run_local_beat_track(&worker, input_path, backend, timeout) {
                 Ok(rep) => return Ok(rep),
                 Err(e) => warnings.push(format!("local_gpu skipped: {e}")),
@@ -245,10 +357,57 @@ pub fn evaluate_quality_hybrid(
     backend: &str,
     timeout: Duration,
 ) -> Result<QualityEvalResult> {
+    evaluate_quality_hybrid_impl(None, input_path, reference_path, vocal, backend, timeout)
+}
+
+/// Variant of [`evaluate_quality_hybrid`] adding `worker_root` to child `FORGE_WORKER_ROOT`.
+pub fn evaluate_quality_hybrid_in_root(
+    worker_root: &Path,
+    input_path: &Path,
+    reference_path: Option<&Path>,
+    vocal: bool,
+    backend: &str,
+    timeout: Duration,
+) -> Result<QualityEvalResult> {
+    evaluate_quality_hybrid_impl(
+        Some(worker_root),
+        input_path,
+        reference_path,
+        vocal,
+        backend,
+        timeout,
+    )
+}
+
+fn compute_quality_delta(
+    metrics: &QualityEvalMetrics,
+    ref_metrics: Option<&QualityEvalMetrics>,
+) -> (Option<BTreeMap<String, f64>>, Option<bool>) {
+    let Some(rm) = ref_metrics else {
+        return (None, None);
+    };
+    let mut d = BTreeMap::new();
+    let comp_d = ((metrics.composite_score - rm.composite_score) * 10_000.0).round() / 10_000.0;
+    d.insert("composite_score".to_string(), comp_d);
+    d.insert(
+        "crest_factor_db".to_string(),
+        ((metrics.crest_factor_db - rm.crest_factor_db) * 10_000.0).round() / 10_000.0,
+    );
+    (Some(d), Some(comp_d >= 0.0))
+}
+
+fn evaluate_quality_hybrid_impl(
+    worker_root: Option<&Path>,
+    input_path: &Path,
+    reference_path: Option<&Path>,
+    vocal: bool,
+    backend: &str,
+    timeout: Duration,
+) -> Result<QualityEvalResult> {
     let mut warnings = Vec::new();
     let allow_worker = !matches!(backend, "rust" | "acoustic-proxy");
     if allow_worker {
-        if let Some(worker) = try_local_worker() {
+        if let Some(worker) = try_local_worker_with_root(worker_root) {
             match run_local_evaluate_quality(
                 &worker,
                 input_path,
@@ -271,20 +430,7 @@ pub fn evaluate_quality_hybrid(
     }
     let metrics = rust_acoustic_metrics(input_path)?;
     let ref_metrics = reference_path.map(rust_acoustic_metrics).transpose()?;
-    let (delta, improved) = match &ref_metrics {
-        Some(rm) => {
-            let mut d = BTreeMap::new();
-            let comp_d =
-                ((metrics.composite_score - rm.composite_score) * 10_000.0).round() / 10_000.0;
-            d.insert("composite_score".to_string(), comp_d);
-            d.insert(
-                "crest_factor_db".to_string(),
-                ((metrics.crest_factor_db - rm.crest_factor_db) * 10_000.0).round() / 10_000.0,
-            );
-            (Some(d), Some(comp_d >= 0.0))
-        }
-        None => (None, None),
-    };
+    let (delta, improved) = compute_quality_delta(&metrics, ref_metrics.as_ref());
     Ok(QualityEvalResult {
         backend: "rust-acoustic-proxy".to_string(),
         metrics,

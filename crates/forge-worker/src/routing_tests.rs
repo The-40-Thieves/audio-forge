@@ -45,11 +45,13 @@ fn stub_worker(dir: &Path, unix: &str, windows: &str) -> LocalWorkerCommand {
         LocalWorkerCommand {
             program: "cmd".into(),
             args: vec!["/C".into(), bat.into()],
+            worker_roots: Vec::new(),
         }
     } else {
         LocalWorkerCommand {
             program: "sh".into(),
             args: vec!["-c".into(), unix.into(), "stub".into()],
+            worker_roots: Vec::new(),
         }
     }
 }
@@ -154,6 +156,7 @@ fn auto_reports_local_gpu_failure_and_falls_back_to_dsp() {
     cfg.local_worker = Some(LocalWorkerCommand {
         program: "forge-no-such-gpu-worker".into(),
         args: Vec::new(),
+        worker_roots: Vec::new(),
     });
     let report = separate_stems(&write_mix(dir.path()), &dir.path().join("stems"), &cfg).unwrap();
     assert_eq!(report.backend, BackendUsed::PureRustDsp);
@@ -182,6 +185,7 @@ fn require_neural_fails_instead_of_falling_back_to_dsp() {
     cfg.local_worker = Some(LocalWorkerCommand {
         program: "forge-no-such-gpu-worker".into(),
         args: Vec::new(),
+        worker_roots: Vec::new(),
     });
     let stems = dir.path().join("stems");
     let err = separate_stems(&write_mix(dir.path()), &stems, &cfg).unwrap_err();

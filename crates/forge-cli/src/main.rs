@@ -2256,72 +2256,92 @@ fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
     }
 }
 
+fn load_daw_project_cache(
+    project: &std::path::Path,
+    strict: bool,
+) -> anyhow::Result<(DawProject, ClipCache, Vec<String>)> {
+    let proj = DawProject::load_from_file(project)?;
+    let proj_dir = project.parent();
+    let mut cache = ClipCache::default();
+    let mut missing_clips = Vec::new();
+    for tr in &proj.tracks {
+        for obj in &tr.objects {
+            let disk_path = forge_engine::resolve_project_media_path(&obj.source_path, proj_dir);
+            if let Err(e) = cache.load_clip_from_path_for_rate(
+                obj.source_path.clone(),
+                &disk_path,
+                proj.sample_rate,
+            ) {
+                if strict {
+                    return Err(e.into());
+                }
+                missing_clips.push(format!("{}: {e}", obj.source_path.display()));
+            }
+        }
+    }
+    Ok((proj, cache, missing_clips))
+}
+
+fn run_daw_inspect(project: &std::path::Path, json: bool) -> anyhow::Result<()> {
+    let (proj, cache, missing_clips) = load_daw_project_cache(project, false)?;
+    let engine = ObjectOrientedEngine::compile(&proj, &cache);
+    let summary = proj.inspect_summary(engine.total_pdc_samples(), missing_clips);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    println!(
+        "ForgeStudio Project '{}' | {} Hz | {:.1} BPM ({}) | {} tracks ({} objects, {} MIDI clips) | {} aux buses | PDC: {} spl",
+        summary.name,
+        summary.sample_rate,
+        summary.bpm,
+        summary.time_signature,
+        summary.tracks,
+        summary.audio_objects,
+        summary.midi_clips,
+        summary.aux_buses,
+        summary.total_pdc_samples
+    );
+    if !summary.missing_clips.is_empty() {
+        eprintln!(
+            "Warning: {} clip(s) missing on disk",
+            summary.missing_clips.len()
+        );
+    }
+    Ok(())
+}
+
+fn run_daw_bounce(
+    project: &std::path::Path,
+    output: &std::path::Path,
+    stems_dir: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let (proj, cache, _) = load_daw_project_cache(project, true)?;
+    let report = ObjectOrientedEngine::bounce_to_wav(&proj, &cache, output)?;
+    let exported_stems = match stems_dir {
+        Some(dir) => ObjectOrientedEngine::bounce_stems(&proj, &cache, dir)?,
+        None => Vec::new(),
+    };
+    let result = serde_json::json!({
+        "output": output.display().to_string(),
+        "integrated_lufs": report.integrated_lufs,
+        "true_peak_dbtp": report.true_peak_dbtp,
+        "stems_exported": exported_stems.len(),
+    });
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
 #[inline(never)]
 fn run_daw_cli(action: DawAction) -> anyhow::Result<()> {
     match action {
-        DawAction::Inspect { project, json } => {
-            let proj = DawProject::load_from_file(&project)?;
-            let mut cache = ClipCache::default();
-            let mut missing_clips = Vec::new();
-            for tr in &proj.tracks {
-                for obj in &tr.objects {
-                    if let Err(e) = cache.load_clip(&obj.source_path) {
-                        missing_clips.push(format!("{}: {e}", obj.source_path.display()));
-                    }
-                }
-            }
-            let engine = ObjectOrientedEngine::compile(&proj, &cache);
-            let summary = proj.inspect_summary(engine.total_pdc_samples(), missing_clips);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
-            } else {
-                println!(
-                    "ForgeStudio Project '{}' | {} Hz | {:.1} BPM ({}) | {} tracks ({} objects, {} MIDI clips) | {} aux buses | PDC: {} spl",
-                    summary.name,
-                    summary.sample_rate,
-                    summary.bpm,
-                    summary.time_signature,
-                    summary.tracks,
-                    summary.audio_objects,
-                    summary.midi_clips,
-                    summary.aux_buses,
-                    summary.total_pdc_samples
-                );
-                if !summary.missing_clips.is_empty() {
-                    eprintln!(
-                        "Warning: {} clip(s) missing on disk",
-                        summary.missing_clips.len()
-                    );
-                }
-            }
-        }
+        DawAction::Inspect { project, json } => run_daw_inspect(&project, json),
         DawAction::Bounce {
             project,
             output,
             stems_dir,
-        } => {
-            let proj = DawProject::load_from_file(&project)?;
-            let mut cache = ClipCache::default();
-            for tr in &proj.tracks {
-                for obj in &tr.objects {
-                    cache.load_clip(&obj.source_path)?;
-                }
-            }
-            let report = ObjectOrientedEngine::bounce_to_wav(&proj, &cache, &output)?;
-            let mut exported_stems = Vec::new();
-            if let Some(dir) = stems_dir {
-                exported_stems = ObjectOrientedEngine::bounce_stems(&proj, &cache, &dir)?;
-            }
-            let result = serde_json::json!({
-                "output": output.display().to_string(),
-                "integrated_lufs": report.integrated_lufs,
-                "true_peak_dbtp": report.true_peak_dbtp,
-                "stems_exported": exported_stems.len(),
-            });
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        }
+        } => run_daw_bounce(&project, &output, stems_dir.as_deref()),
     }
-    Ok(())
 }
 
 #[inline(never)]
@@ -2789,5 +2809,48 @@ mod tests {
             "expected mismatch warning, got {:?}",
             res.warnings
         );
+    }
+
+    #[test]
+    fn daw_bounce_resolves_relative_media_from_project_dir() {
+        let (dir, decoy) = (
+            tempfile::tempdir().expect("proj"),
+            tempfile::tempdir().expect("decoy"),
+        );
+        std::fs::create_dir_all(dir.path().join("media")).expect("mkdir");
+        std::fs::create_dir_all(decoy.path().join("media")).expect("mkdir decoy");
+        AudioBuffer::from_channels(vec![vec![0.75; 4_800]; 2], 48_000)
+            .expect("buf")
+            .save_wav(dir.path().join("media/clip.wav"), 24)
+            .expect("save proj clip");
+        AudioBuffer::from_channels(vec![vec![0.15; 4_800]; 2], 48_000)
+            .expect("buf")
+            .save_wav(decoy.path().join("media/clip.wav"), 24)
+            .expect("save decoy clip");
+        let mut proj = DawProject::new("PortableBounce", 48_000, 120.0);
+        proj.master_inserts.clear();
+        let obj_id = proj.alloc_id();
+        proj.tracks[0].objects.push(forge_engine::AudioObject::new(
+            obj_id,
+            "Clip",
+            std::path::PathBuf::from("media/clip.wav"),
+            4_800,
+        ));
+        let proj_path = dir.path().join("session.forgeproj");
+        proj.save_to_file(&proj_path).expect("save proj");
+        let resolved = forge_engine::resolve_project_media_path(
+            std::path::Path::new("media/clip.wav"),
+            Some(dir.path()),
+        );
+        assert_eq!(resolved, dir.path().join("media/clip.wav"));
+        let out_wav = dir.path().join("bounce.wav");
+        super::run_daw_cli(DawAction::Bounce {
+            project: proj_path,
+            output: out_wav.clone(),
+            stems_dir: None,
+        })
+        .expect("bounce");
+        let bounced = AudioBuffer::load(&out_wav).expect("load bounce");
+        assert!((bounced.channels[0][100] - 0.75).abs() < 1e-4);
     }
 }

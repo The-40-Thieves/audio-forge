@@ -1215,3 +1215,105 @@ impl WaveformPeaks {
         }
     }
 }
+
+/// Strips any leading `./` or `.\` components from a path without touching disk.
+fn clean_dot_prefix(path: &std::path::Path) -> &std::path::Path {
+    let mut cur = path;
+    while let Ok(rest) = cur.strip_prefix(".") {
+        cur = rest;
+    }
+    cur
+}
+
+/// Lexically resolves `.` and safe `..` segments without requiring files to exist on disk.
+fn clean_path_lexically(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn absolutize_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        clean_path_lexically(path)
+    } else {
+        clean_path_lexically(&std::env::current_dir().unwrap_or_default().join(path))
+    }
+}
+
+fn strip_dir_prefix(path: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(rel) = path.strip_prefix(dir)
+        && !rel.as_os_str().is_empty()
+    {
+        return Some(rel.to_path_buf());
+    }
+    None
+}
+
+/// Normalizes a newly created or imported `disk_path` for storage in `AudioObject::source_path`.
+///
+/// Paths inside `project_dir` are stored relative to `project_dir`, while relative paths outside
+/// `project_dir` are promoted to absolute paths so later resolution against `project_dir` works.
+pub fn normalize_project_media_path(
+    disk_path: &std::path::Path,
+    project_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let clean_disk = clean_dot_prefix(disk_path);
+    let Some(dir) = project_dir
+        .map(clean_dot_prefix)
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return clean_disk.to_path_buf();
+    };
+    if let Some(rel) = strip_dir_prefix(clean_disk, dir) {
+        return rel;
+    }
+    let abs_disk = absolutize_path(clean_disk);
+    let abs_dir = absolutize_path(dir);
+    if let Some(rel) = strip_dir_prefix(&abs_disk, &abs_dir) {
+        return rel;
+    }
+    if let (Ok(canon_disk), Ok(canon_dir)) = (
+        std::fs::canonicalize(&abs_disk),
+        std::fs::canonicalize(&abs_dir),
+    ) && let Some(rel) = strip_dir_prefix(&canon_disk, &canon_dir)
+    {
+        return rel;
+    }
+    if clean_disk.is_relative() {
+        abs_disk
+    } else {
+        clean_disk.to_path_buf()
+    }
+}
+
+/// Resolves a clip's `source_path` against `project_dir` when it is relative, falling back to
+/// `source_path` as-is if a legacy CWD-relative file exists only at the unprefixed location.
+pub fn resolve_project_media_path(
+    source_path: &std::path::Path,
+    project_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if source_path.is_relative()
+        && let Some(dir) = project_dir
+            .map(clean_dot_prefix)
+            .filter(|p| !p.as_os_str().is_empty())
+    {
+        let candidate = dir.join(source_path);
+        if candidate.exists() || !source_path.exists() {
+            return candidate;
+        }
+    }
+    source_path.to_path_buf()
+}

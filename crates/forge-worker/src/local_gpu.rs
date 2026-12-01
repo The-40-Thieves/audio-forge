@@ -29,6 +29,7 @@ pub const MAX_WORKER_TIMEOUT: Duration = Duration::from_secs(86_400);
 pub struct LocalWorkerCommand {
     pub program: OsString,
     pub args: Vec<OsString>,
+    pub worker_roots: Vec<PathBuf>,
 }
 
 impl LocalWorkerCommand {
@@ -45,7 +46,24 @@ impl LocalWorkerCommand {
                 project.into(),
                 script.into(),
             ],
+            worker_roots: Vec::new(),
         }
+    }
+
+    /// Appends an explicit child-only allowed root (`FORGE_WORKER_ROOT`) for staged worker I/O.
+    #[must_use]
+    pub fn with_worker_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.worker_roots.push(root.into());
+        self
+    }
+}
+
+fn apply_worker_roots(cmd: &mut Command, worker: &LocalWorkerCommand) {
+    if worker.worker_roots.is_empty() {
+        return;
+    }
+    if let Ok(joined) = std::env::join_paths(&worker.worker_roots) {
+        cmd.env("FORGE_WORKER_ROOT", joined);
     }
 }
 
@@ -94,6 +112,7 @@ fn worker_io_cmd(
         .arg(input_path)
         .arg("--output-dir")
         .arg(output_dir);
+    apply_worker_roots(&mut cmd, worker);
     cmd
 }
 
@@ -296,6 +315,7 @@ fn worker_in_only_cmd(worker: &LocalWorkerCommand, subcmd: &str, input_path: &Pa
         .arg(subcmd)
         .arg("--input")
         .arg(input_path);
+    apply_worker_roots(&mut cmd, worker);
     cmd
 }
 
@@ -599,6 +619,7 @@ mod client_tests {
                 "mock-worker".into(),
                 out_file.into_os_string(),
             ],
+            worker_roots: Vec::new(),
         };
         #[cfg(windows)]
         let cmd = {
@@ -614,6 +635,7 @@ mod client_tests {
             LocalWorkerCommand {
                 program: "cmd".into(),
                 args: vec!["/C".into(), bat.into_os_string()],
+                worker_roots: Vec::new(),
             }
         };
         (dir, cmd)
