@@ -19,12 +19,14 @@ pub mod renderer;
 pub use audio_io::{LiveAudioEngine, LiveRecorder, RecordedTake};
 pub use forge_dsp::{BeatGridReport, TempoPoint, analyze_beat_grid, resample_buffer_sinc};
 pub use fx::FxProcessor;
-pub use midi::{MidiClip, MidiNote, PolySynth, SynthPreset};
+pub use midi::{CompiledMidiTrack, MidiClip, MidiNote, PolySynth, SynthPreset};
 pub use project::{
     AudioObject, AutomationLane, AutomationPoint, AuxBus, DawProject, DawProjectSummary, FadeCurve,
-    FxSlotConfig, MAX_PROJECT_JSON_BYTES, MAX_TEMPO_POINTS, MAX_UNDO_DEPTH, ObjectEq3,
-    PROJECT_SCHEMA_VERSION, TimelineMarker, Track, TrackSend, UndoStack, WaveformPeaks,
-    normalize_project_media_path, resolve_project_media_path,
+    FxSlotConfig, MAX_MIDI_CLIPS_PER_TRACK, MAX_MIDI_NOTES_PER_CLIP, MAX_PROJECT_DSP_WEIGHT,
+    MAX_PROJECT_ESTIMATED_DSP_BYTES, MAX_PROJECT_FX_SLOTS, MAX_PROJECT_JSON_BYTES,
+    MAX_TEMPO_POINTS, MAX_TOTAL_MIDI_NOTES, MAX_UNDO_DEPTH, ObjectEq3, PROJECT_SCHEMA_VERSION,
+    TimelineMarker, Track, TrackSend, UndoStack, WaveformPeaks, normalize_project_media_path,
+    resolve_project_media_path,
 };
 pub use renderer::{ClipCache, EngineMeters, ObjectOrientedEngine, resample_buffer_linear};
 
@@ -1233,5 +1235,149 @@ mod tests {
             "loop wrap discontinuity click detected: max_delta={max_delta}, around wrap={:?}",
             &l[509..516]
         );
+    }
+
+    fn test_note(
+        id: u64,
+        start_samples: u64,
+        length_samples: u64,
+        pitch: u8,
+        vel: f32,
+    ) -> MidiNote {
+        MidiNote {
+            id,
+            start_samples,
+            length_samples,
+            start_beats: None,
+            length_beats: None,
+            pitch,
+            velocity: vel,
+        }
+    }
+
+    #[test]
+    fn project_rejects_excessive_midi_and_dsp_budgets() {
+        let mut midi_proj = DawProject::new("TooManyNotes", 48_000, 120.0);
+        let mut clip = MidiClip::new(10, "Dense", 480_000);
+        clip.notes = (0..(MAX_MIDI_NOTES_PER_CLIP as u64 + 1))
+            .map(|idx| test_note(idx + 1, idx, 64, 60, 0.8))
+            .collect();
+        midi_proj.tracks[0].midi_clips.push(clip);
+        assert!(DawProject::from_json(&serde_json::to_string(&midi_proj).unwrap()).is_err());
+
+        let mut total_midi_proj = DawProject::new("TooManyTotalNotes", 48_000, 120.0);
+        let clips_needed = (MAX_TOTAL_MIDI_NOTES / 4_096) + 1;
+        for c in 0..clips_needed {
+            let mut blk = MidiClip::new((c + 1) as u64, "Block", 480_000);
+            blk.notes = (0..4_096_u64)
+                .map(|n| test_note((c as u64) * 10_000 + n + 1, n, 64, 64, 0.7))
+                .collect();
+            total_midi_proj.tracks[0].midi_clips.push(blk);
+        }
+        assert!(DawProject::from_json(&serde_json::to_string(&total_midi_proj).unwrap()).is_err());
+
+        let mut dsp_proj = DawProject::new("HeavyDsp", 48_000, 120.0);
+        dsp_proj.master_inserts.clear();
+        for tr_idx in 0..6 {
+            if tr_idx > 0 {
+                let id = (tr_idx + 1) as u64;
+                dsp_proj
+                    .tracks
+                    .push(Track::new(id, format!("Heavy {id}"), [80, 140, 220]));
+            }
+            for _ in 0..24 {
+                dsp_proj.tracks[tr_idx]
+                    .inserts
+                    .push(FxSlotConfig::default_open_soothe());
+            }
+        }
+        assert!(DawProject::from_json(&serde_json::to_string(&dsp_proj).unwrap()).is_err());
+    }
+
+    #[test]
+    fn compiled_midi_track_matches_linear_synth_on_playback_and_seeks() {
+        let sr = 48_000_u32;
+        let mut clip1 = MidiClip::new(1, "LeadA", 600);
+        clip1.timeline_start_samples = 20;
+        clip1.notes = vec![
+            test_note(1, 0, 180, 60, 0.85),
+            test_note(2, 120, 240, 67, 0.65),
+        ];
+        let mut clip2 = MidiClip::new(2, "LeadB", 300);
+        clip2.timeline_start_samples = 450;
+        clip2.notes = vec![test_note(3, 20, 500, 72, 0.9)];
+        let clips = vec![clip1, clip2];
+        let compiled = CompiledMidiTrack::compile(&clips);
+
+        let mut linear_synth = PolySynth::new(f64::from(sr));
+        let mut compiled_synth = PolySynth::new(f64::from(sr));
+        let mut timeline: Vec<u64> = (0..520).collect();
+        timeline.extend(150..320);
+        timeline.extend(700..820);
+
+        for &pos in &timeline {
+            let expected = linear_synth.render_sample(&clips, SynthPreset::PluckLead, pos);
+            let actual =
+                compiled_synth.render_sample_compiled(&compiled, SynthPreset::PluckLead, pos);
+            assert!(
+                (expected.0 - actual.0).abs() < 1e-6 && (expected.1 - actual.1).abs() < 1e-6,
+                "mismatch at pos={pos}: expected={expected:?}, actual={actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_midi_seek_preserves_dense_chord_voice_order() {
+        let mut clip = MidiClip::new(1, "DenseChord", 400);
+        clip.timeline_start_samples = 100;
+        clip.notes = (0_u64..17)
+            .map(|i| test_note(i + 1, 0, 200, (48 + i) as u8, 0.8))
+            .collect();
+        let clips = vec![clip];
+        let compiled = CompiledMidiTrack::compile(&clips);
+
+        let mut seq = PolySynth::new(48_000.0);
+        let mut jump = PolySynth::new(48_000.0);
+        for pos in 98..120 {
+            let s = seq.render_sample_compiled(&compiled, SynthPreset::PluckLead, pos);
+            if pos >= 100 {
+                let j = jump.render_sample_compiled(&compiled, SynthPreset::PluckLead, pos);
+                assert!(
+                    (s.0 - j.0).abs() < 1e-6 && (s.1 - j.1).abs() < 1e-6,
+                    "dense chord divergence at pos={pos}: seq={s:?}, jump={j:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compute_total_pdc_samples_matches_compiled_engine() {
+        let sr = 48_000_u32;
+        let cache = ClipCache::default();
+        let mut proj = DawProject::new("PdcParity", sr, 120.0);
+        proj.tracks
+            .push(Track::new(2, "SidechainSource", [100, 180, 220]));
+        let mut high_lat_soothe = FxSlotConfig::default_open_soothe();
+        if let FxSlotConfig::OpenSoothe { low_latency, .. } = &mut high_lat_soothe {
+            *low_latency = false;
+        }
+        proj.tracks[0].inserts.push(high_lat_soothe);
+        proj.tracks[0]
+            .inserts
+            .push(FxSlotConfig::default_vocal_tune());
+        let mut spacer = FxSlotConfig::default_open_spacer();
+        if let FxSlotConfig::OpenSpacer {
+            sidechain_track_id, ..
+        } = &mut spacer
+        {
+            *sidechain_track_id = Some(1);
+        }
+        proj.tracks[1].inserts.push(spacer);
+        proj.aux_buses[0]
+            .inserts
+            .push(FxSlotConfig::default_open_soothe());
+
+        let engine = ObjectOrientedEngine::compile(&proj, &cache);
+        assert_eq!(proj.compute_total_pdc_samples(), engine.total_pdc_samples());
     }
 }

@@ -17,6 +17,12 @@ pub const MAX_TRACKS: usize = 256;
 pub const MAX_AUX_BUSES: usize = 64;
 pub const MAX_OBJECTS_PER_TRACK: usize = 4_096;
 pub const MAX_FX_SLOTS: usize = 32;
+pub const MAX_MIDI_CLIPS_PER_TRACK: usize = 512;
+pub const MAX_MIDI_NOTES_PER_CLIP: usize = 16_384;
+pub const MAX_TOTAL_MIDI_NOTES: usize = 65_536;
+pub const MAX_PROJECT_FX_SLOTS: usize = 512;
+pub const MAX_PROJECT_DSP_WEIGHT: usize = 2_048;
+pub const MAX_PROJECT_ESTIMATED_DSP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PROJECT_DURATION_SECS: u64 = 4 * 3600;
 pub const MAX_BOUNCE_FRAMES: usize = 128 * 1024 * 1024;
 /// Maximum tempo map nodes accepted in `.forgeproj` deserialization.
@@ -228,6 +234,65 @@ impl FxSlotConfig {
 
     pub fn set_bypass(&mut self, value: bool) {
         match_fx_bypass!(self, b => *b = value);
+    }
+
+    /// Relative graph weight reflecting CPU / FFT allocation cost for global project limits.
+    pub fn complexity_weight(&self) -> usize {
+        match self {
+            Self::OpenSoothe { .. } | Self::OpenSpacer { .. } => 16,
+            Self::SplitEq { .. } | Self::SpaceVerb { .. } | Self::VocalTune { .. } => 8,
+            Self::MasterLimiter { .. } | Self::PhaseMatchEq { .. } => 4,
+            _ => 1,
+        }
+    }
+
+    /// Conservative estimated runtime allocation footprint (in bytes) of this FX slot.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        match self {
+            Self::OpenSoothe { .. } | Self::OpenSpacer { .. } => 256 * 1024,
+            Self::SplitEq { .. } | Self::SpaceVerb { .. } | Self::VocalTune { .. } => 128 * 1024,
+            Self::MasterLimiter { .. } | Self::PhaseMatchEq { .. } => 64 * 1024,
+            _ => 8 * 1024,
+        }
+    }
+
+    /// Algorithmic latency in samples for PDC calculation without allocating a runtime processor.
+    pub fn latency_samples(
+        &self,
+        sample_rate: f64,
+        self_track_idx: Option<usize>,
+        track_ids: &[u64],
+    ) -> usize {
+        if self.is_bypassed() {
+            return 0;
+        }
+        match self {
+            Self::OpenSoothe { low_latency, .. } => {
+                if *low_latency {
+                    256
+                } else {
+                    2048
+                }
+            }
+            Self::MasterLimiter { .. } => {
+                let sr = sample_rate.max(8_000.0);
+                ((sr * forge_dsp::LIMITER_LOOKAHEAD_MS / 1000.0).round() as usize).clamp(32, 512)
+            }
+            Self::VocalTune { .. } => {
+                let sr = if sample_rate.is_finite() {
+                    sample_rate.clamp(8_000.0, 384_000.0)
+                } else {
+                    48_000.0
+                };
+                ((sr * 0.0213).round() as usize).clamp(256, 4096) / 2 + 16
+            }
+            Self::OpenSpacer { .. }
+                if crate::fx::open_spacer_sidechain_active(self, self_track_idx, track_ids) =>
+            {
+                2048
+            }
+            _ => 0,
+        }
     }
 
     pub fn default_open_soothe() -> Self {
@@ -914,6 +979,203 @@ impl DawProject {
     pub fn to_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self).map_err(ForgeError::from)
     }
+}
+
+fn resolve_cfg_sidechain_idx(
+    track_ids: &[u64],
+    self_idx: Option<usize>,
+    cfg: &FxSlotConfig,
+) -> Option<usize> {
+    let FxSlotConfig::OpenSpacer {
+        bypass: false,
+        sidechain_track_id: Some(sc_id),
+        ..
+    } = cfg
+    else {
+        return None;
+    };
+    track_ids
+        .iter()
+        .enumerate()
+        .find(|&(idx, &id)| self_idx != Some(idx) && id == *sc_id)
+        .map(|(idx, _)| idx)
+}
+
+fn validate_project_midi_track(
+    tr: &mut Track,
+    max_id: &mut u64,
+    max_samples: u64,
+    total_notes: &mut usize,
+) -> Result<()> {
+    if tr.midi_clips.len() > MAX_MIDI_CLIPS_PER_TRACK {
+        return Err(ForgeError::InvalidParameter(format!(
+            "Track exceeds maximum MIDI clips ({MAX_MIDI_CLIPS_PER_TRACK})"
+        )));
+    }
+    for mc in &mut tr.midi_clips {
+        if mc.timeline_end_samples() > max_samples {
+            return Err(ForgeError::InvalidParameter(
+                "MIDI clip extends beyond maximum project duration".to_string(),
+            ));
+        }
+        if mc.notes.len() > MAX_MIDI_NOTES_PER_CLIP {
+            return Err(ForgeError::InvalidParameter(format!(
+                "MIDI clip exceeds maximum notes ({MAX_MIDI_NOTES_PER_CLIP})"
+            )));
+        }
+        *total_notes = total_notes.saturating_add(mc.notes.len());
+        if *total_notes > MAX_TOTAL_MIDI_NOTES {
+            return Err(ForgeError::InvalidParameter(format!(
+                "Project exceeds maximum total MIDI notes ({MAX_TOTAL_MIDI_NOTES})"
+            )));
+        }
+        *max_id = (*max_id).max(mc.id.saturating_add(1));
+        for n in &mut mc.notes {
+            if n.end_samples() > max_samples {
+                return Err(ForgeError::InvalidParameter(
+                    "MIDI note extends beyond maximum project duration".to_string(),
+                ));
+            }
+            n.pitch = n.pitch.min(127);
+            *max_id = (*max_id).max(n.id.saturating_add(1));
+            n.velocity = if n.velocity.is_finite() {
+                n.velocity.clamp(0.05, 1.0)
+            } else {
+                0.8
+            };
+        }
+    }
+    Ok(())
+}
+
+impl DawProject {
+    fn clean_f32_clamped(v: &mut f32, def: f32, lo: f32, hi: f32) {
+        *v = if v.is_finite() { v.clamp(lo, hi) } else { def };
+    }
+
+    /// Validates that total active FX slots, weighted complexity, and estimated RAM stay bounded.
+    pub fn validate_dsp_budget(&self) -> Result<()> {
+        let mut slots = 0_usize;
+        let mut weight = 0_usize;
+        let mut mem_bytes = 0_usize;
+        let mut account = |chain: &[FxSlotConfig]| {
+            for cfg in chain {
+                slots = slots.saturating_add(1);
+                weight = weight.saturating_add(cfg.complexity_weight());
+                mem_bytes = mem_bytes.saturating_add(cfg.estimated_memory_bytes());
+            }
+        };
+        account(&self.master_inserts);
+        for bus in &self.aux_buses {
+            account(&bus.inserts);
+        }
+        for tr in &self.tracks {
+            account(&tr.inserts);
+            for obj in &tr.objects {
+                account(&obj.fx_chain);
+            }
+        }
+        if slots > MAX_PROJECT_FX_SLOTS
+            || weight > MAX_PROJECT_DSP_WEIGHT
+            || mem_bytes > MAX_PROJECT_ESTIMATED_DSP_BYTES
+        {
+            return Err(ForgeError::InvalidParameter(format!(
+                "Project DSP budget exceeded ({slots}/{MAX_PROJECT_FX_SLOTS} slots, weight {weight}/{MAX_PROJECT_DSP_WEIGHT}, est. {mem_bytes}/{MAX_PROJECT_ESTIMATED_DSP_BYTES} bytes)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn raw_object_latencies(&self, sr: f64, track_ids: &[u64]) -> Vec<usize> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .map(|(tr_idx, tr)| {
+                tr.objects
+                    .iter()
+                    .map(|o| {
+                        o.fx_chain
+                            .iter()
+                            .map(|c| c.latency_samples(sr, Some(tr_idx), track_ids))
+                            .sum()
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    fn aligned_object_latencies(&self, sr: f64, track_ids: &[u64]) -> Vec<usize> {
+        let raw_obj_lats = self.raw_object_latencies(sr, track_ids);
+        self.tracks
+            .iter()
+            .enumerate()
+            .map(|(tr_idx, tr)| {
+                tr.objects
+                    .iter()
+                    .map(|obj| {
+                        let mut cur = 0_usize;
+                        for cfg in &obj.fx_chain {
+                            if let Some(sc_idx) =
+                                resolve_cfg_sidechain_idx(track_ids, Some(tr_idx), cfg)
+                            {
+                                cur = cur.max(raw_obj_lats[sc_idx].saturating_add(1));
+                            }
+                            cur = cur.saturating_add(cfg.latency_samples(
+                                sr,
+                                Some(tr_idx),
+                                track_ids,
+                            ));
+                        }
+                        cur
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Computes total project Plugin Delay Compensation in samples without allocating DSP processors.
+    pub fn compute_total_pdc_samples(&self) -> usize {
+        let sr = f64::from(self.sample_rate.max(8_000));
+        let track_ids: Vec<u64> = self.tracks.iter().map(|t| t.id).collect();
+        let base_obj_lats = self.aligned_object_latencies(sr, &track_ids);
+        let max_track_lat = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(tr_idx, tr)| {
+                let mut cur = base_obj_lats[tr_idx];
+                for cfg in &tr.inserts {
+                    if let Some(sc_idx) = resolve_cfg_sidechain_idx(&track_ids, Some(tr_idx), cfg) {
+                        cur = cur.max(base_obj_lats[sc_idx]);
+                    }
+                    cur = cur.saturating_add(cfg.latency_samples(sr, Some(tr_idx), &track_ids));
+                }
+                cur
+            })
+            .max()
+            .unwrap_or(0);
+        let max_aux_lat = self
+            .aux_buses
+            .iter()
+            .map(|b| {
+                b.inserts
+                    .iter()
+                    .map(|c| c.latency_samples(sr, None, &track_ids))
+                    .sum()
+            })
+            .max()
+            .unwrap_or(0);
+        let master_lat: usize = self
+            .master_inserts
+            .iter()
+            .map(|c| c.latency_samples(sr, None, &track_ids))
+            .sum();
+        max_track_lat
+            .saturating_add(max_aux_lat)
+            .saturating_add(master_lat)
+    }
 
     /// Deserializes a `.forgeproj` JSON string with strict size & parameter validation.
     pub fn from_json(raw: &str) -> Result<Self> {
@@ -939,16 +1201,10 @@ impl DawProject {
             2 | 4 | 8 | 16 => proj.time_sig_den,
             _ => 4,
         };
-        if !proj.master_gain_db.is_finite() {
-            proj.master_gain_db = 0.0;
-        }
-        proj.master_gain_db = proj.master_gain_db.clamp(-48.0, 12.0);
+        Self::clean_f32_clamped(&mut proj.master_gain_db, 0.0, -48.0, 12.0);
         if proj.loop_end_samples < proj.loop_start_samples {
             std::mem::swap(&mut proj.loop_start_samples, &mut proj.loop_end_samples);
         }
-
-        let mut max_id = proj.next_id;
-        let max_samples = u64::from(proj.sample_rate).saturating_mul(MAX_PROJECT_DURATION_SECS);
         if proj.tracks.len() > MAX_TRACKS
             || proj.aux_buses.len() > MAX_AUX_BUSES
             || proj.master_inserts.len() > MAX_FX_SLOTS
@@ -957,72 +1213,77 @@ impl DawProject {
                 "Project exceeds maximum track, aux bus, or master insert limits".to_string(),
             ));
         }
-        let clean_f32 = |v: &mut f32, def: f32, lo: f32, hi: f32| {
-            *v = if v.is_finite() { v.clamp(lo, hi) } else { def };
-        };
-        for bus in &mut proj.aux_buses {
+        proj.validate_loaded_entities()?;
+        proj.validate_dsp_budget()?;
+        Ok(proj)
+    }
+
+    fn validate_loaded_entities(&mut self) -> Result<()> {
+        let mut max_id = self.next_id;
+        let max_samples = u64::from(self.sample_rate).saturating_mul(MAX_PROJECT_DURATION_SECS);
+        for bus in &mut self.aux_buses {
             if bus.inserts.len() > MAX_FX_SLOTS {
                 return Err(ForgeError::InvalidParameter(
                     "Aux bus exceeds maximum FX insert slots".to_string(),
                 ));
             }
             max_id = max_id.max(bus.id.saturating_add(1));
-            clean_f32(&mut bus.gain_db, 0.0, -60.0, 12.0);
-            clean_f32(&mut bus.pan, 0.0, -1.0, 1.0);
+            Self::clean_f32_clamped(&mut bus.gain_db, 0.0, -60.0, 12.0);
+            Self::clean_f32_clamped(&mut bus.pan, 0.0, -1.0, 1.0);
         }
-        for tr in &mut proj.tracks {
+        let mut total_notes = 0_usize;
+        for tr in &mut self.tracks {
             if tr.objects.len() > MAX_OBJECTS_PER_TRACK || tr.inserts.len() > MAX_FX_SLOTS {
                 return Err(ForgeError::InvalidParameter(
                     "Track exceeds maximum object or FX insert limits".to_string(),
                 ));
             }
             max_id = max_id.max(tr.id.saturating_add(1));
-            clean_f32(&mut tr.gain_db, 0.0, -60.0, 12.0);
-            clean_f32(&mut tr.pan, 0.0, -1.0, 1.0);
+            Self::clean_f32_clamped(&mut tr.gain_db, 0.0, -60.0, 12.0);
+            Self::clean_f32_clamped(&mut tr.pan, 0.0, -1.0, 1.0);
             tr.volume_auto.points.retain(|p| p.value.is_finite());
             tr.volume_auto.points.sort_by_key(|p| p.sample_pos);
             tr.pan_auto.points.retain(|p| p.value.is_finite());
             tr.pan_auto.points.sort_by_key(|p| p.sample_pos);
             for send in &mut tr.sends {
-                clean_f32(&mut send.gain_db, -12.0, -120.0, 12.0);
+                Self::clean_f32_clamped(&mut send.gain_db, -12.0, -120.0, 12.0);
             }
-            for obj in &mut tr.objects {
-                if obj.fx_chain.len() > MAX_FX_SLOTS {
-                    return Err(ForgeError::InvalidParameter(
-                        "Audio object exceeds maximum FX chain slots".to_string(),
-                    ));
-                }
-                if obj.timeline_end_samples() > max_samples {
-                    return Err(ForgeError::InvalidParameter(
-                        "Audio object extends beyond maximum project duration".to_string(),
-                    ));
-                }
-                max_id = max_id.max(obj.id.saturating_add(1));
-                clean_f32(&mut obj.gain_db, 0.0, -48.0, 24.0);
-                clean_f32(&mut obj.pan, 0.0, -1.0, 1.0);
-                clean_f32(&mut obj.time_stretch, 1.0, 0.5, 2.0);
-                clean_f32(&mut obj.pitch_semitones, 0.0, -12.0, 12.0);
-                clean_f32(&mut obj.eq.low_db, 0.0, -24.0, 24.0);
-                clean_f32(&mut obj.eq.mid_db, 0.0, -24.0, 24.0);
-                clean_f32(&mut obj.eq.high_db, 0.0, -24.0, 24.0);
-            }
-            for mc in &mut tr.midi_clips {
-                if mc.timeline_end_samples() > max_samples {
-                    return Err(ForgeError::InvalidParameter(
-                        "MIDI clip extends beyond maximum project duration".to_string(),
-                    ));
-                }
-                max_id = max_id.max(mc.id.saturating_add(1));
-                for n in &mut mc.notes {
-                    max_id = max_id.max(n.id.saturating_add(1));
-                    clean_f32(&mut n.velocity, 0.8, 0.05, 1.0);
-                }
-            }
+            Self::validate_track_objects(tr, &mut max_id, max_samples)?;
+            validate_project_midi_track(tr, &mut max_id, max_samples, &mut total_notes)?;
         }
-        proj.next_id = max_id;
-        proj.tempo_map
+        self.next_id = max_id;
+        self.clean_tempo_map();
+        Ok(())
+    }
+
+    fn validate_track_objects(tr: &mut Track, max_id: &mut u64, max_samples: u64) -> Result<()> {
+        for obj in &mut tr.objects {
+            if obj.fx_chain.len() > MAX_FX_SLOTS {
+                return Err(ForgeError::InvalidParameter(
+                    "Audio object exceeds maximum FX chain slots".to_string(),
+                ));
+            }
+            if obj.timeline_end_samples() > max_samples {
+                return Err(ForgeError::InvalidParameter(
+                    "Audio object extends beyond maximum project duration".to_string(),
+                ));
+            }
+            *max_id = (*max_id).max(obj.id.saturating_add(1));
+            Self::clean_f32_clamped(&mut obj.gain_db, 0.0, -48.0, 24.0);
+            Self::clean_f32_clamped(&mut obj.pan, 0.0, -1.0, 1.0);
+            Self::clean_f32_clamped(&mut obj.time_stretch, 1.0, 0.5, 2.0);
+            Self::clean_f32_clamped(&mut obj.pitch_semitones, 0.0, -12.0, 12.0);
+            Self::clean_f32_clamped(&mut obj.eq.low_db, 0.0, -24.0, 24.0);
+            Self::clean_f32_clamped(&mut obj.eq.mid_db, 0.0, -24.0, 24.0);
+            Self::clean_f32_clamped(&mut obj.eq.high_db, 0.0, -24.0, 24.0);
+        }
+        Ok(())
+    }
+
+    fn clean_tempo_map(&mut self) {
+        self.tempo_map
             .retain(|tp| tp.time_secs.is_finite() && tp.time_secs >= 0.0 && tp.bpm.is_finite());
-        for tp in &mut proj.tempo_map {
+        for tp in &mut self.tempo_map {
             tp.bpm = tp.bpm.clamp(20.0, 300.0);
             tp.time_sig_num = tp.time_sig_num.clamp(1, 32);
             tp.time_sig_den = match tp.time_sig_den {
@@ -1030,12 +1291,11 @@ impl DawProject {
                 _ => 4,
             };
         }
-        proj.tempo_map
+        self.tempo_map
             .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-        proj.tempo_map
+        self.tempo_map
             .dedup_by(|a, b| (a.time_secs - b.time_secs).abs() < 1e-6);
-        proj.tempo_map.truncate(MAX_TEMPO_POINTS);
-        Ok(proj)
+        self.tempo_map.truncate(MAX_TEMPO_POINTS);
     }
 
     fn clean_base_bpm(&self) -> f64 {

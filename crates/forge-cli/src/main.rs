@@ -2283,9 +2283,8 @@ fn load_daw_project_cache(
 }
 
 fn run_daw_inspect(project: &std::path::Path, json: bool) -> anyhow::Result<()> {
-    let (proj, cache, missing_clips) = load_daw_project_cache(project, false)?;
-    let engine = ObjectOrientedEngine::compile(&proj, &cache);
-    let summary = proj.inspect_summary(engine.total_pdc_samples(), missing_clips);
+    let (proj, _cache, missing_clips) = load_daw_project_cache(project, false)?;
+    let summary = proj.inspect_summary(proj.compute_total_pdc_samples(), missing_clips);
     if json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());

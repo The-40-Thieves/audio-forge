@@ -27,6 +27,7 @@ import argparse
 import array
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -34,6 +35,7 @@ import secrets
 import shutil
 import struct
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
@@ -1739,6 +1741,73 @@ def run_evaluate(
     }
 
 
+YUE2_MAX_FILE_BYTES = 128 * 1024 * 1024
+YUE2_MAX_TOTAL_BYTES = 192 * 1024 * 1024
+YUE2_MAX_TEXT_CHARS = 65_536
+
+
+def _init_yue2_client(
+    client_cls: Any, space_id: str, download_dir: Path
+) -> tuple[Any, bool]:
+    try:
+        sig = inspect.signature(client_cls)
+        params = sig.parameters
+        supports_dir = "download_files" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_dir = False
+    if supports_dir:
+        return client_cls(space_id, download_files=str(download_dir)), True
+    return client_cls(space_id), False
+
+
+def _validate_yue2_file(
+    raw_path: object, label: str, download_dir: Path | None
+) -> tuple[str, int]:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise RuntimeError(f"YuE2 remote output missing valid {label} path")
+    p = Path(raw_path)
+    if p.is_symlink() or not p.is_file():
+        raise RuntimeError(f"YuE2 remote {label} is not a regular file: {raw_path}")
+    resolved = p.resolve()
+    if download_dir is not None and not resolved.is_relative_to(download_dir.resolve()):
+        raise RuntimeError(
+            f"YuE2 remote {label} escaped private download directory: {resolved}"
+        )
+    size = resolved.stat().st_size
+    if size > YUE2_MAX_FILE_BYTES:
+        raise RuntimeError(
+            f"YuE2 remote {label} ({size} bytes) exceeds {YUE2_MAX_FILE_BYTES}-byte limit"
+        )
+    return str(resolved), size
+
+
+def _validate_yue2_outputs(
+    result: tuple[object, object, object, object],
+    download_dir: Path | None,
+) -> dict[str, str]:
+    mp3_raw, flac_raw, abc_raw, elapsed_raw = result
+    abc_str = str(abc_raw)
+    elapsed_str = str(elapsed_raw)
+    if len(abc_str) > YUE2_MAX_TEXT_CHARS or len(elapsed_str) > YUE2_MAX_TEXT_CHARS:
+        raise RuntimeError(
+            f"YuE2 text output exceeds {YUE2_MAX_TEXT_CHARS}-character safety limit"
+        )
+    mp3_path, mp3_size = _validate_yue2_file(mp3_raw, "mp3_path", download_dir)
+    flac_path, flac_size = _validate_yue2_file(flac_raw, "flac_path", download_dir)
+    if mp3_size + flac_size > YUE2_MAX_TOTAL_BYTES:
+        raise RuntimeError(
+            f"YuE2 aggregate output ({mp3_size + flac_size} bytes) exceeds {YUE2_MAX_TOTAL_BYTES}-byte budget"
+        )
+    return {
+        "mp3_path": mp3_path,
+        "flac_path": flac_path,
+        "abc_score": abc_str,
+        "elapsed": elapsed_str,
+    }
+
+
 def run_yue2_remote(
     style: str,
     lyrics: str,
@@ -1752,28 +1821,39 @@ def run_yue2_remote(
         raise ValueError(f"timeout_s must be positive and finite, got {timeout_s!r}")
     from gradio_client import Client
 
-    client = Client(space_id)
-    job = client.submit(
-        style=style,
-        lyrics=lyrics,
-        planning_mode=planning_mode,
-        render_quality=ode_steps,
-        seed=seed,
-        api_name="/generate_song",
-    )
+    download_dir = Path(tempfile.mkdtemp(prefix="forge_yue2_"))
+    client, bounded_dir = _init_yue2_client(Client, space_id, download_dir)
+    ok = False
     try:
-        mp3_path, flac_path, abc_score, elapsed = job.result(timeout=timeout_s)
-    except FutureTimeoutError as exc:
-        job.cancel()
-        raise RuntimeError(
-            f"YuE2 Space '{space_id}' did not answer within {timeout_s:g} s"
-        ) from exc
-    return {
-        "mp3_path": str(mp3_path),
-        "flac_path": str(flac_path),
-        "abc_score": str(abc_score),
-        "elapsed": str(elapsed),
-    }
+        job = client.submit(
+            style=style,
+            lyrics=lyrics,
+            planning_mode=planning_mode,
+            render_quality=ode_steps,
+            seed=seed,
+            api_name="/generate_song",
+        )
+        try:
+            raw_result = job.result(timeout=timeout_s)
+        except FutureTimeoutError as exc:
+            job.cancel()
+            raise RuntimeError(
+                f"YuE2 Space '{space_id}' did not answer within {timeout_s:g} s"
+            ) from exc
+        if not isinstance(raw_result, (tuple, list)) or len(raw_result) != 4:
+            raise RuntimeError("YuE2 Space returned unexpected output tuple shape")
+        res = _validate_yue2_outputs(
+            tuple(raw_result),
+            download_dir if bounded_dir else None,
+        )
+        ok = True
+        return res
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+        if not ok:
+            shutil.rmtree(download_dir, ignore_errors=True)
 
 
 def _load_sha256_manifest() -> dict[str, str]:

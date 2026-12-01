@@ -11,7 +11,7 @@ use forge_dsp::{
 };
 
 use crate::fx::FxProcessor;
-use crate::midi::PolySynth;
+use crate::midi::{CompiledMidiTrack, PolySynth};
 use crate::project::{AudioObject, AuxBus, DawProject, ObjectEq3, Track, WaveformPeaks};
 
 /// Simple pre-allocated stereo delay line for sample-accurate Plugin Delay Compensation (PDC).
@@ -139,6 +139,7 @@ struct ObjectRuntime {
 struct TrackRuntime {
     config: Track,
     objects: Vec<ObjectRuntime>,
+    compiled_midi: CompiledMidiTrack,
     synth: PolySynth,
     synth_pdc: PdcDelayLine,
     inserts: Vec<FxProcessor>,
@@ -513,6 +514,7 @@ fn compile_tracks(
         tracks.push(TrackRuntime {
             config: track.clone(),
             objects: obj_runtimes,
+            compiled_midi: CompiledMidiTrack::compile(&track.midi_clips),
             synth: PolySynth::new(sr),
             synth_pdc: PdcDelayLine::new(max_obj_latency),
             inserts,
@@ -707,6 +709,7 @@ impl ObjectOrientedEngine {
         }
         for (tr_idx, (a, b)) in prev.tracks.iter().zip(next.tracks.iter()).enumerate() {
             if a.objects.len() != b.objects.len()
+                || a.midi_clips != b.midi_clips
                 || Self::fx_chain_latency_changed(&a.inserts, &b.inserts, Some(tr_idx), &track_ids)
             {
                 return false;
@@ -769,6 +772,7 @@ impl ObjectOrientedEngine {
         }
         for (tr_idx, (tr_rt, tr_cfg)) in self.tracks.iter().zip(project.tracks.iter()).enumerate() {
             if tr_rt.objects.len() != tr_cfg.objects.len()
+                || tr_rt.config.midi_clips != tr_cfg.midi_clips
                 || tr_rt.inserts.len() != tr_cfg.inserts.len()
                 || Self::fx_chain_latency_changed(
                     &tr_rt.config.inserts,
@@ -1131,10 +1135,10 @@ impl ObjectOrientedEngine {
                 tr_l += ol;
                 tr_r += or_;
             }
-            if !tr.config.midi_clips.is_empty() {
+            if !tr.compiled_midi.is_empty() || tr.synth.has_active_voices() {
                 let (mut ml, mut mr) =
                     tr.synth
-                        .render_sample(&tr.config.midi_clips, tr.config.synth_preset, pos);
+                        .render_sample_compiled(&tr.compiled_midi, tr.config.synth_preset, pos);
                 (ml, mr) = tr.synth_pdc.process(ml, mr);
                 tr_l += ml;
                 tr_r += mr;

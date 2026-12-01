@@ -21,6 +21,12 @@ Changes from upstream:
   - Track `is_activating: AtomicBool` across `activate()` via `ActivatingGuard` and
     invoke `host.request_restart()` from `Task::LatencyChanged` when dynamic latency
     changes outside `activate()`.
+- `src/wrapper/vst3/wrapper.rs`, `IComponent::set_state`:
+  - Validate stream extents with checked subtraction (`validated_vst3_state_len`),
+    enforce the 64 MiB maximum state size matching CLAP (`MAX_VST3_STATE_LENGTH`),
+    and read in bounded 64 KiB initialized chunks with `try_reserve` instead of
+    narrowing `(eof_pos - current_pos) as i32` or using `Vec::with_capacity` /
+    `set_len` on an untrusted length.
 - `src/audio_setup.rs`, `main_output_name`: read `names.main_output` instead of
   `names.main_input`, so a custom output port name is not replaced by the input's.
 

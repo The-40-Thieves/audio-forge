@@ -431,23 +431,14 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             return kResultFalse;
         }
 
-        let stream_byte_size = (eof_pos - current_pos) as i32;
-        let mut num_bytes_read = 0;
-        let mut read_buffer: Vec<u8> = Vec::with_capacity(stream_byte_size as usize);
-        state.read(
-            read_buffer.as_mut_ptr() as *mut c_void,
-            read_buffer.capacity() as i32,
-            &mut num_bytes_read,
-        );
-        read_buffer.set_len(num_bytes_read as usize);
-
-        // If the size is zero, some hosts will always return `kResultFalse` even if the read was
-        // 'successful', so we can't check the return value but we can check the number of bytes
-        // read.
-        if read_buffer.len() != stream_byte_size as usize {
-            nih_debug_assert_failure!("Unexpected stream length");
+        let Some(stream_byte_size) = validated_vst3_state_len(current_pos, eof_pos) else {
+            nih_debug_assert_failure!("Invalid or oversized VST3 state stream length");
             return kResultFalse;
-        }
+        };
+        let Some(read_buffer) = read_vst3_state_chunks(&state, stream_byte_size) else {
+            nih_debug_assert_failure!("Unexpected VST3 state stream read length");
+            return kResultFalse;
+        };
 
         match state::deserialize_json(&read_buffer) {
             Some(mut state) => {
@@ -1891,5 +1882,64 @@ impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
         _data: SharedVstPtr<dyn IBStream>,
     ) -> tresult {
         kInvalidArgument
+    }
+}
+
+/// Validates and bounds VST3 `IBStream` state length using checked integer arithmetic
+/// and matching the CLAP wrapper's 64 MiB maximum serialized state limit.
+const MAX_VST3_STATE_LENGTH: usize = 64 * 1024 * 1024;
+
+fn validated_vst3_state_len(current_pos: i64, eof_pos: i64) -> Option<usize> {
+    if current_pos < 0 || eof_pos < current_pos {
+        return None;
+    }
+    let delta = eof_pos.checked_sub(current_pos)?;
+    let len = usize::try_from(delta).ok()?;
+    (len <= MAX_VST3_STATE_LENGTH).then_some(len)
+}
+
+unsafe fn read_vst3_state_chunks(
+    state: &vst3_sys::VstPtr<dyn IBStream>,
+    stream_byte_size: usize,
+) -> Option<Vec<u8>> {
+    const READ_CHUNK_SIZE: usize = 64 * 1024;
+    let mut read_buffer = Vec::new();
+    let mut chunk_buf = vec![0u8; READ_CHUNK_SIZE.min(stream_byte_size).max(1)];
+    while read_buffer.len() < stream_byte_size {
+        let to_read = (stream_byte_size - read_buffer.len()).min(READ_CHUNK_SIZE);
+        let mut num_bytes_read = 0_i32;
+        state.read(
+            chunk_buf.as_mut_ptr() as *mut c_void,
+            to_read as i32,
+            &mut num_bytes_read,
+        );
+        if num_bytes_read <= 0 || (num_bytes_read as usize) > to_read {
+            return None;
+        }
+        let n = num_bytes_read as usize;
+        read_buffer.try_reserve(n).ok()?;
+        read_buffer.extend_from_slice(&chunk_buf[..n]);
+    }
+    (read_buffer.len() == stream_byte_size).then_some(read_buffer)
+}
+
+#[cfg(test)]
+mod vst3_state_tests {
+    use super::{MAX_VST3_STATE_LENGTH, validated_vst3_state_len};
+
+    #[test]
+    fn rejects_negative_overflow_and_oversized_extents() {
+        assert_eq!(validated_vst3_state_len(-1, 16), None);
+        assert_eq!(validated_vst3_state_len(32, 16), None);
+        assert_eq!(validated_vst3_state_len(0, i64::MAX), None);
+        assert_eq!(
+            validated_vst3_state_len(0, (MAX_VST3_STATE_LENGTH + 1) as i64),
+            None
+        );
+        assert_eq!(validated_vst3_state_len(0, 0), Some(0));
+        assert_eq!(
+            validated_vst3_state_len(64, (MAX_VST3_STATE_LENGTH + 64) as i64),
+            Some(MAX_VST3_STATE_LENGTH)
+        );
     }
 }

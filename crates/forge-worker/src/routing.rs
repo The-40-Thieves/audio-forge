@@ -365,10 +365,12 @@ fn finish(
 ) -> SeparationReport {
     fallbacks.extend(skipped);
     for reason in &fallbacks {
-        eprintln!("forge-worker: {reason}");
+        let safe = crate::colab::sanitize_diagnostic_text(reason, 400);
+        eprintln!("forge-worker: {safe}");
     }
     for warn in &warnings {
-        eprintln!("forge-worker: warning: {warn}");
+        let safe = crate::colab::sanitize_diagnostic_text(warn, 400);
+        eprintln!("forge-worker: warning: {safe}");
     }
     eprintln!("forge-worker: stem separation ran on {}", backend.as_str());
     SeparationReport {

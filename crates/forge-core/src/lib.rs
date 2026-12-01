@@ -246,15 +246,18 @@ impl AudioBuffer {
 
 /// Maximum supported WAV channel count for native decoding.
 pub const MAX_WAV_CHANNELS: usize = 64;
-/// Maximum total decoded samples across all channels (~2 GiB as `f64`).
-pub const MAX_AUDIO_SAMPLES: usize = 256 * 1024 * 1024;
+/// Maximum total decoded PCM `f64` payload bytes across all channels (512 MiB).
+pub const MAX_AUDIO_DECODED_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum total decoded samples across all channels (512 MiB as `f64`).
+pub const MAX_AUDIO_SAMPLES: usize = MAX_AUDIO_DECODED_BYTES / std::mem::size_of::<f64>();
 const MAX_INITIAL_FRAME_RESERVE: usize = 65_536;
+const DEINTERLEAVE_RESERVE_CHUNK: usize = 65_536;
 
 /// Splits interleaved `samples` into `ch_count` planar channels of equal length.
 ///
 /// Returns [`ForgeError::AudioIo`] for a decode error, invalid/oversized channel counts or sample
-/// totals, or when the sample count is not a whole number of frames, so a truncated last frame can
-/// never produce ragged channels and a crafted header cannot trigger an OOM abort.
+/// totals, allocation exhaustion, or when the sample count is not a whole number of frames, so a
+/// truncated last frame can never produce ragged channels and a crafted header cannot trigger an OOM abort.
 pub(crate) fn deinterleave_whole_frames<I>(
     samples: I,
     ch_count: usize,
@@ -273,16 +276,30 @@ where
         )));
     }
     let frames_hint = (samples.size_hint().0 / ch_count).min(MAX_INITIAL_FRAME_RESERVE);
-    let mut channels = vec![Vec::with_capacity(frames_hint); ch_count];
+    let mut channels = Vec::new();
+    channels
+        .try_reserve(ch_count)
+        .map_err(|e| io_error(format!("Audio channel buffer allocation failed: {e}")))?;
+    for _ in 0..ch_count {
+        let mut ch = Vec::new();
+        ch.try_reserve(frames_hint)
+            .map_err(|e| io_error(format!("Audio frame buffer allocation failed: {e}")))?;
+        channels.push(ch);
+    }
     let mut total = 0_usize;
     for (idx, sample) in samples.enumerate() {
         if idx >= MAX_AUDIO_SAMPLES {
             return Err(io_error(format!(
-                "WAV exceeds maximum decoded sample limit ({MAX_AUDIO_SAMPLES} samples)"
+                "WAV exceeds maximum decoded sample budget ({MAX_AUDIO_SAMPLES} samples)"
             )));
         }
         let val = sample.map_err(|e| io_error(e.to_string()))?;
-        channels[idx % ch_count].push(val);
+        let ch = &mut channels[idx % ch_count];
+        if ch.len() == ch.capacity() {
+            ch.try_reserve(DEINTERLEAVE_RESERVE_CHUNK)
+                .map_err(|e| io_error(format!("Audio frame buffer growth failed: {e}")))?;
+        }
+        ch.push(val);
         total = idx + 1;
     }
     if !total.is_multiple_of(ch_count) {
@@ -585,11 +602,40 @@ mod tests {
 
     #[test]
     fn load_wav_rejects_oversized_data_len_header_and_excessive_channels() {
-        // 44-byte WAV claiming ~4 GiB payload must fail cleanly instead of OOM-aborting.
+        // 44-byte WAV claiming ~4 GiB payload must fail preflight before allocating/reading.
         let huge = pcm16_wav_bytes(1, 0xFFFF_FFF0, &[]);
-        assert_load_wav_rejects(&huge, "Failed to read enough bytes");
+        assert_load_wav_rejects(&huge, "decoded sample budget");
+
+        // Truncated small header still rejects cleanly on EOF.
+        let truncated = pcm16_wav_bytes(1, 1024, &[]);
+        assert_load_wav_rejects(&truncated, "Failed to read enough bytes");
 
         let many_ch = pcm16_wav_bytes(65, 0, &[]);
         assert_load_wav_rejects(&many_ch, "Unsupported WAV channel count");
+    }
+
+    #[test]
+    fn wav_header_exceeding_sample_budget_and_oversized_reader_are_rejected() {
+        let over_budget_samples = (MAX_AUDIO_SAMPLES as u32).saturating_add(16);
+        let huge_wav = pcm16_wav_bytes(1, over_budget_samples.saturating_mul(2), &[]);
+        let err = AudioBuffer::load_wav_from_reader(std::io::Cursor::new(huge_wav), "over.wav")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("decoded sample budget"),
+            "unexpected error: {err}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let big_file = dir.path().join("sparse.wav");
+        {
+            let f = std::fs::File::create(&big_file).unwrap();
+            f.set_len(260 * 1024 * 1024).unwrap();
+        }
+        let f = std::fs::File::open(&big_file).unwrap();
+        let err = AudioBuffer::load_from_reader(f, std::path::Path::new("sparse.wav")).unwrap_err();
+        assert!(
+            err.to_string().contains("byte safety limit"),
+            "unexpected error: {err}"
+        );
     }
 }
