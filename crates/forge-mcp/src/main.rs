@@ -37,33 +37,32 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use sandbox::PathSandbox;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tasks::TaskRegistry;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, Sleep};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TransportMode {
     Stdio,
-    Http {
-        addr: SocketAddr,
-        allow_non_loopback: bool,
-        stateless: bool,
-    },
+    Http { addr: SocketAddr, stateless: bool },
 }
 
 #[derive(Debug, Clone, Parser)]
 #[command(name = "forge-mcp", version, about = "ForgeAudio Studio MCP Server")]
 struct McpCli {
-    /// Serve Streamable HTTP MCP transport on <host:port> instead of stdio.
+    /// Serve Streamable HTTP MCP transport on loopback <host:port> (requires FORGE_MCP_HTTP_TOKEN).
     #[arg(long, value_name = "HOST:PORT")]
     http: Option<SocketAddr>,
-
-    /// Allow binding Streamable HTTP to non-loopback addresses (requires FORGE_MCP_HTTP_TOKEN).
-    #[arg(long)]
-    allow_non_loopback: bool,
 
     /// Serve Streamable HTTP in strict stateless JSON-response mode (2026-07-28 compliant).
     #[arg(long)]
@@ -74,14 +73,13 @@ fn cli_to_transport_mode(cli: McpCli) -> Result<TransportMode, String> {
     match cli.http {
         None => Ok(TransportMode::Stdio),
         Some(addr) => {
-            if !addr.ip().is_loopback() && !cli.allow_non_loopback {
+            if !addr.ip().is_loopback() {
                 return Err(format!(
-                    "Refusing non-loopback HTTP bind address '{addr}' without --allow-non-loopback"
+                    "Refusing non-loopback plaintext HTTP bind address '{addr}': bind forge-mcp to loopback (127.0.0.1 or [::1]) behind an authenticated TLS-terminating reverse proxy"
                 ));
             }
             Ok(TransportMode::Http {
                 addr,
-                allow_non_loopback: cli.allow_non_loopback,
                 stateless: cli.stateless,
             })
         }
@@ -352,30 +350,19 @@ fn check_bearer_auth(headers: &hyper::HeaderMap, expected: &str) -> bool {
         && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
 }
 
-fn resolve_http_policy(
-    addr: SocketAddr,
-    allow_non_loopback: bool,
-    raw_secret: Option<&str>,
-) -> Result<(bool, Option<String>), String> {
-    let is_loopback = addr.ip().is_loopback();
-    if !is_loopback && !allow_non_loopback {
+fn resolve_http_policy(addr: SocketAddr, raw_secret: Option<&str>) -> Result<String, String> {
+    if !addr.ip().is_loopback() {
         return Err(format!(
-            "Refusing non-loopback HTTP bind address '{addr}' without --allow-non-loopback"
+            "Refusing non-loopback plaintext HTTP bind address '{addr}': bind forge-mcp to loopback (127.0.0.1 or [::1]) behind an authenticated TLS-terminating reverse proxy"
         ));
     }
-    let secret = raw_secret
+    raw_secret
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    if !is_loopback && secret.is_none() {
-        return Err(
-            "Refusing non-loopback HTTP bind without a non-empty FORGE_MCP_HTTP_TOKEN bearer secret"
-                .to_string(),
-        );
-    }
-    // Never disable Host-header checks on loopback addresses even if --allow-non-loopback is passed.
-    let disable_host_check = !is_loopback && allow_non_loopback;
-    Ok((disable_host_check, secret))
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            "Refusing HTTP bind without a non-empty FORGE_MCP_HTTP_TOKEN bearer secret (use default stdio transport for unauthenticated local IDE sessions)".to_string()
+        })
 }
 
 fn parse_authority_host(authority: &str) -> Option<&str> {
@@ -462,20 +449,17 @@ fn oauth_protected_resource_response<B>(
 
 fn preflight_http_request<B>(
     headers: &hyper::HeaderMap,
-    auth_header: Option<&str>,
-    enforce_loopback_origin: bool,
+    expected_secret: &str,
     oauth_issuer: Option<&str>,
 ) -> Option<hyper::Response<AuthBody<B>>> {
-    if enforce_loopback_origin && !is_allowed_loopback_origin(headers) {
+    if !is_allowed_loopback_origin(headers) {
         return Some(static_http_response(
             hyper::StatusCode::FORBIDDEN,
             None,
             b"Forbidden origin\n",
         ));
     }
-    if let Some(expected) = auth_header
-        && !check_bearer_auth(headers, expected)
-    {
+    if !check_bearer_auth(headers, expected_secret) {
         let challenge = oauth_issuer.map_or_else(
             || "Bearer".to_string(),
             |_| {
@@ -499,12 +483,181 @@ fn preflight_http_request<B>(
     None
 }
 
+#[derive(Clone, Copy)]
+struct HttpServerLimits {
+    max_connections: usize,
+    max_per_peer: usize,
+    pre_auth_timeout: Duration,
+    idle_timeout: Duration,
+}
+
+impl Default for HttpServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 64,
+            max_per_peer: 16,
+            pre_auth_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(300),
+        }
+    }
+}
+
+struct ConnectionPermit {
+    peer: IpAddr,
+    peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    _sem: OwnedSemaphorePermit,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.peers.lock()
+            && let Some(cnt) = guard.get_mut(&self.peer)
+        {
+            if *cnt <= 1 {
+                guard.remove(&self.peer);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+struct PeerConnLimiter {
+    sem: Arc<Semaphore>,
+    peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_peer: usize,
+}
+
+impl PeerConnLimiter {
+    fn new(max_connections: usize, max_per_peer: usize) -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(max_connections.max(1))),
+            peers: Arc::new(Mutex::new(HashMap::new())),
+            max_per_peer: max_per_peer.max(1),
+        }
+    }
+
+    fn try_acquire(&self, peer: IpAddr) -> Option<ConnectionPermit> {
+        let sem_permit = Arc::clone(&self.sem).try_acquire_owned().ok()?;
+        let mut guard = self.peers.lock().ok()?;
+        let count = guard.entry(peer).or_insert(0);
+        if *count >= self.max_per_peer {
+            return None;
+        }
+        *count += 1;
+        Some(ConnectionPermit {
+            peer,
+            peers: Arc::clone(&self.peers),
+            _sem: sem_permit,
+        })
+    }
+}
+
+struct IdleTimeoutStream {
+    inner: TcpStream,
+    sleep: Pin<Box<Sleep>>,
+    authenticated: Arc<AtomicBool>,
+    pre_auth_timeout: Duration,
+    idle_timeout: Duration,
+}
+
+impl IdleTimeoutStream {
+    fn new(
+        inner: TcpStream,
+        authenticated: Arc<AtomicBool>,
+        pre_auth_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            sleep: Box::pin(tokio::time::sleep(pre_auth_timeout)),
+            authenticated,
+            pre_auth_timeout,
+            idle_timeout,
+        }
+    }
+
+    fn current_timeout(&self) -> Duration {
+        if self.authenticated.load(Ordering::Acquire) {
+            self.idle_timeout
+        } else {
+            self.pre_auth_timeout
+        }
+    }
+}
+
+impl AsyncRead for IdleTimeoutStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let prev_len = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > prev_len {
+                    let deadline = Instant::now() + self.current_timeout();
+                    self.sleep.as_mut().reset(deadline);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP connection timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for IdleTimeoutStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    let deadline = Instant::now() + self.current_timeout();
+                    self.sleep.as_mut().reset(deadline);
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone)]
+struct HttpConnContext {
+    svc: TowerToHyperService<StreamableHttpService<ForgeMcpServer, LocalSessionManager>>,
+    expected_secret: Arc<str>,
+    oauth_issuer: Option<Arc<str>>,
+    limits: HttpServerLimits,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
 async fn handle_http_request<S, B>(
     req: hyper::Request<hyper::body::Incoming>,
     svc: S,
-    auth_header: Option<Arc<str>>,
-    enforce_loopback_origin: bool,
+    expected_secret: Arc<str>,
     oauth_issuer: Option<Arc<str>>,
+    authenticated: Arc<AtomicBool>,
 ) -> Result<hyper::Response<AuthBody<B>>, std::convert::Infallible>
 where
     S: hyper::service::Service<
@@ -521,12 +674,12 @@ where
     }
     if let Some(denied) = preflight_http_request(
         req.headers(),
-        auth_header.as_deref(),
-        enforce_loopback_origin,
+        expected_secret.as_ref(),
         oauth_issuer.as_deref(),
     ) {
         return Ok(denied);
     }
+    authenticated.store(true, Ordering::Release);
     let resp = hyper::service::Service::call(&svc, req)
         .await
         .expect("TowerToHyperService error is Infallible");
@@ -535,28 +688,35 @@ where
 
 async fn serve_http_connection(
     stream: TcpStream,
-    svc: TowerToHyperService<StreamableHttpService<ForgeMcpServer, LocalSessionManager>>,
-    auth_header: Option<Arc<str>>,
-    enforce_loopback_origin: bool,
-    oauth_issuer: Option<Arc<str>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    _permit: OwnedSemaphorePermit,
+    mut ctx: HttpConnContext,
+    _permit: ConnectionPermit,
 ) {
-    let io = TokioIo::new(stream);
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let io = TokioIo::new(IdleTimeoutStream::new(
+        stream,
+        Arc::clone(&authenticated),
+        ctx.limits.pre_auth_timeout,
+        ctx.limits.idle_timeout,
+    ));
     let hyper_svc = hyper::service::service_fn(move |req| {
         handle_http_request(
             req,
-            svc.clone(),
-            auth_header.clone(),
-            enforce_loopback_origin,
-            oauth_issuer.clone(),
+            ctx.svc.clone(),
+            Arc::clone(&ctx.expected_secret),
+            ctx.oauth_issuer.clone(),
+            Arc::clone(&authenticated),
         )
     });
     let mut builder = AutoServerBuilder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(30));
+        .header_read_timeout(ctx.limits.pre_auth_timeout);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(ctx.limits.pre_auth_timeout))
+        .keep_alive_timeout(ctx.limits.pre_auth_timeout);
     let conn = builder.serve_connection(io, hyper_svc);
     tokio::select! {
         res = conn => {
@@ -564,62 +724,77 @@ async fn serve_http_connection(
                 eprintln!("forge-mcp: HTTP connection error: {err}");
             }
         }
-        _ = shutdown_rx.wait_for(|&closed| closed) => {}
+        _ = ctx.shutdown_rx.wait_for(|&closed| closed) => {}
     }
 }
 
-async fn run_http_on_listener(
+async fn run_http_on_listener_with_limits(
     server: ForgeMcpServer,
     listener: TcpListener,
     mut config: StreamableHttpServerConfig,
-    expected_secret: Option<Arc<str>>,
-    enforce_loopback_origin: bool,
+    expected_secret: Arc<str>,
     oauth_issuer: Option<Arc<str>>,
+    limits: HttpServerLimits,
 ) {
     let ct = config.cancellation_token.clone();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let conn_limit = Arc::new(tokio::sync::Semaphore::new(64));
-    let mcp_svc = TowerToHyperService::new(StreamableHttpService::new(
+    let limiter = PeerConnLimiter::new(limits.max_connections, limits.max_per_peer);
+    let svc = TowerToHyperService::new(StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
         std::mem::take(&mut config),
     ));
+    let base_ctx = HttpConnContext {
+        svc,
+        expected_secret,
+        oauth_issuer,
+        limits,
+        shutdown_rx,
+    };
     loop {
         tokio::select! {
             _ = ct.cancelled() => break,
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else {
+                let Ok((stream, peer)) = accepted else {
                     break;
                 };
-                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                let Some(permit) = limiter.try_acquire(peer.ip()) else {
                     drop(stream);
                     continue;
                 };
-                tokio::spawn(serve_http_connection(
-                    stream,
-                    mcp_svc.clone(),
-                    expected_secret.clone(),
-                    enforce_loopback_origin,
-                    oauth_issuer.clone(),
-                    shutdown_rx.clone(),
-                    permit,
-                ));
+                tokio::spawn(serve_http_connection(stream, base_ctx.clone(), permit));
             }
         }
     }
     let _ = shutdown_tx.send(true);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+async fn run_http_on_listener(
+    server: ForgeMcpServer,
+    listener: TcpListener,
+    config: StreamableHttpServerConfig,
+    expected_secret: Arc<str>,
+    oauth_issuer: Option<Arc<str>>,
+) {
+    run_http_on_listener_with_limits(
+        server,
+        listener,
+        config,
+        expected_secret,
+        oauth_issuer,
+        HttpServerLimits::default(),
+    )
+    .await;
+}
+
 async fn run_http(
     server: ForgeMcpServer,
     addr: SocketAddr,
-    allow_non_loopback: bool,
     stateless: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw_secret = std::env::var("FORGE_MCP_HTTP_TOKEN").ok();
-    let (disable_host_check, secret) =
-        resolve_http_policy(addr, allow_non_loopback, raw_secret.as_deref())
-            .map_err(std::io::Error::other)?;
+    let secret = resolve_http_policy(addr, raw_secret.as_deref()).map_err(std::io::Error::other)?;
     let oauth_issuer = std::env::var("FORGE_MCP_OAUTH_ISSUER")
         .ok()
         .map(|s| s.trim().to_string())
@@ -629,9 +804,6 @@ async fn run_http(
     let local_addr = listener.local_addr()?;
     eprintln!("forge-mcp: Streamable HTTP listening on http://{local_addr}");
     let mut config = StreamableHttpServerConfig::default();
-    if disable_host_check {
-        config = config.disable_allowed_hosts();
-    }
     if stateless {
         config.legacy_session_mode = false;
         config.json_response = true;
@@ -645,8 +817,7 @@ async fn run_http(
         server,
         listener,
         config,
-        secret.map(Arc::<str>::from),
-        !disable_host_check,
+        Arc::<str>::from(secret),
         oauth_issuer,
     )
     .await;
@@ -695,12 +866,8 @@ async fn main() {
                 std::process::exit(1);
             }
         },
-        TransportMode::Http {
-            addr,
-            allow_non_loopback,
-            stateless,
-        } => {
-            if let Err(e) = run_http(server, addr, allow_non_loopback, stateless).await {
+        TransportMode::Http { addr, stateless } => {
+            if let Err(e) = run_http(server, addr, stateless).await {
                 eprintln!("forge-mcp: HTTP server failure: {e}");
                 std::process::exit(1);
             }
@@ -1289,26 +1456,23 @@ mod tests {
         assert!(matches!(
             parse_cli_args(&to_vec(&["--http", "127.0.0.1:8787"])).unwrap(),
             TransportMode::Http {
-                allow_non_loopback: false,
+                stateless: false,
                 ..
             }
         ));
         assert!(matches!(
             parse_cli_args(&to_vec(&["--http", "[::1]:8787"])).unwrap(),
             TransportMode::Http {
-                allow_non_loopback: false,
+                stateless: false,
                 ..
             }
         ));
         let rejected = parse_cli_args(&to_vec(&["--http", "0.0.0.0:8787"])).unwrap_err();
         assert!(rejected.contains("loopback"), "{rejected}");
-        assert!(matches!(
-            parse_cli_args(&to_vec(&["--http", "0.0.0.0:8787", "--allow-non-loopback"])).unwrap(),
-            TransportMode::Http {
-                allow_non_loopback: true,
-                ..
-            }
-        ));
+        let rejected_flag =
+            parse_cli_args(&to_vec(&["--http", "0.0.0.0:8787", "--allow-non-loopback"]))
+                .unwrap_err();
+        assert!(!rejected_flag.is_empty());
     }
 
     async fn rpc_roundtrip(
@@ -1559,17 +1723,73 @@ mod tests {
         let loop_addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
         let any_addr: SocketAddr = "0.0.0.0:8787".parse().unwrap();
 
-        let (disable_host, tok) = resolve_http_policy(loop_addr, true, None).unwrap();
-        assert!(!disable_host, "loopback must keep Host-header validation");
-        assert!(tok.is_none());
+        assert!(resolve_http_policy(loop_addr, None).is_err());
+        assert!(resolve_http_policy(loop_addr, Some("   ")).is_err());
+        assert!(resolve_http_policy(any_addr, Some("secret")).is_err());
 
-        assert!(resolve_http_policy(any_addr, false, Some("secret")).is_err());
-        assert!(resolve_http_policy(any_addr, true, None).is_err());
-        assert!(resolve_http_policy(any_addr, true, Some("   ")).is_err());
+        let tok = resolve_http_policy(loop_addr, Some("  my-secret  ")).unwrap();
+        assert_eq!(tok, "my-secret");
+    }
 
-        let (disable_host, tok) = resolve_http_policy(any_addr, true, Some("my-secret")).unwrap();
-        assert!(disable_host);
-        assert_eq!(tok.as_deref(), Some("my-secret"));
+    #[test]
+    fn http_connection_limiter_enforces_global_and_per_peer_caps() {
+        let ip_a: IpAddr = "127.0.0.1".parse().unwrap();
+        let ip_b: IpAddr = "::1".parse().unwrap();
+        let limiter = PeerConnLimiter::new(3, 2);
+
+        let a1 = limiter.try_acquire(ip_a).expect("a1");
+        let a2 = limiter.try_acquire(ip_a).expect("a2");
+        assert!(limiter.try_acquire(ip_a).is_none(), "per-peer cap reached");
+
+        let b1 = limiter.try_acquire(ip_b).expect("b1 fits global cap");
+        assert!(limiter.try_acquire(ip_b).is_none(), "global cap reached");
+
+        drop(a1);
+        drop(b1);
+        let a3 = limiter.try_acquire(ip_a).expect("slot freed after drop");
+        drop((a2, a3));
+    }
+
+    #[tokio::test]
+    async fn http_unauthenticated_idle_socket_times_out_before_auth() {
+        use tokio::io::AsyncReadExt;
+        let (_root, sb) = setup_mix_sandbox(0.05, 48_000);
+        let server = ForgeMcpServer::new(Arc::new(sb));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let config = StreamableHttpServerConfig::default();
+        let ct = config.cancellation_token.clone();
+        let limits = HttpServerLimits {
+            max_connections: 8,
+            max_per_peer: 4,
+            pre_auth_timeout: Duration::from_millis(120),
+            idle_timeout: Duration::from_secs(5),
+        };
+        let handle = tokio::spawn(async move {
+            run_http_on_listener_with_limits(
+                server,
+                listener,
+                config,
+                Arc::from("s3cr3t"),
+                None,
+                limits,
+            )
+            .await;
+        });
+
+        let mut silent_sock = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+        silent_sock.write_all(b"POST / HTTP/1.1\r\n").await.unwrap();
+        let mut buf = [0_u8; 64];
+        let res = tokio::time::timeout(Duration::from_secs(2), silent_sock.read(&mut buf))
+            .await
+            .expect("socket should close before test timeout");
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "expected pre-auth timeout disconnect, got {res:?}"
+        );
+
+        ct.cancel();
+        let _ = handle.await;
     }
 
     #[tokio::test]
@@ -1582,15 +1802,7 @@ mod tests {
         let config = StreamableHttpServerConfig::default();
         let ct = config.cancellation_token.clone();
         let handle = tokio::spawn(async move {
-            run_http_on_listener(
-                server,
-                listener,
-                config,
-                Some(Arc::from("s3cr3t")),
-                true,
-                None,
-            )
-            .await;
+            run_http_on_listener(server, listener, config, Arc::from("s3cr3t"), None).await;
         });
 
         async fn send_http(addr: SocketAddr, req_head: &str) -> String {
@@ -1854,7 +2066,6 @@ mod tests {
             mode,
             TransportMode::Http {
                 addr: "127.0.0.1:8088".parse().unwrap(),
-                allow_non_loopback: false,
                 stateless: true,
             }
         );
@@ -1884,8 +2095,7 @@ mod tests {
                 server,
                 listener,
                 config,
-                Some(Arc::from("oauth-token")),
-                true,
+                Arc::from("oauth-token"),
                 Some(Arc::from("https://auth.example.com")),
             )
             .await;

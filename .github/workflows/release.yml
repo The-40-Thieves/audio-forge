@@ -23,8 +23,88 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-and-audit:
+    name: Resolve immutable tag & run security audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CARGO_AUDIT_TAG: cargo-audit/v0.23.0
+      CARGO_AUDIT_ASSET: cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+      CARGO_DENY_VERSION: 0.22.2
+      CARGO_DENY_ASSET: cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+      CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable tag commit matches workflow context
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [ "$head_commit" != "$tag_commit" ]; then
+            echo "::error::Checked-out HEAD ($head_commit) does not match tag $TAG ($tag_commit)"
+            exit 1
+          fi
+          if [ "$GITHUB_SHA" != "$tag_commit" ]; then
+            echo "::error::Workflow dispatch context ($GITHUB_SHA) does not match refs/tags/$TAG ($tag_commit). Re-run workflow_dispatch with --ref $TAG so SLSA provenance binds to the tag commit."
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "commit_sha=$tag_commit"
+          } >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          toolchain: stable
+      - name: Verify license coherence
+        run: node scripts/check-license-coherence.mjs
+      - name: Security & license dependency audit (SHA-256 verified)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools/audit tools/deny
+          gh release download "$CARGO_AUDIT_TAG" --repo rustsec/rustsec \
+            --pattern "$CARGO_AUDIT_ASSET" --dir tools
+          gh release download "$CARGO_DENY_VERSION" --repo EmbarkStudios/cargo-deny \
+            --pattern "$CARGO_DENY_ASSET" --dir tools
+          printf '%s  %s\n' \
+            "$CARGO_AUDIT_SHA256" "tools/$CARGO_AUDIT_ASSET" \
+            "$CARGO_DENY_SHA256" "tools/$CARGO_DENY_ASSET" > tools/SHA256SUMS
+          sha256sum -c tools/SHA256SUMS
+          tar -xzf "tools/$CARGO_AUDIT_ASSET" -C tools/audit
+          tar -xzf "tools/$CARGO_DENY_ASSET" -C tools/deny
+          audit_bin="$(find "$PWD/tools/audit" -type f -name cargo-audit | head -n1)"
+          deny_bin="$(find "$PWD/tools/deny" -type f -name cargo-deny | head -n1)"
+          test -f "$audit_bin"
+          test -f "$deny_bin"
+          chmod +x "$audit_bin" "$deny_bin"
+          "$audit_bin" audit
+          "$deny_bin" -L error check
+          rm -rf tools
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Verify python-worker
+        run: |
+          pip install --no-cache-dir --only-binary=:all: uv==0.11.7
+          uv lock --project python-worker --check
+          python3 -m unittest discover -s python-worker -v
+
   build:
     name: build (${{ matrix.os }})
+    needs: resolve-and-audit
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -38,34 +118,25 @@ jobs:
           - os: macos-latest
             platform: macos-arm64
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.resolve-and-audit.outputs.tag }}
+      COMMIT_SHA: ${{ needs.resolve-and-audit.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.resolve-and-audit.outputs.commit_sha }}
           persist-credentials: false
+      - name: Verify checked-out commit matches audited tag SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT_SHA"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
         with:
           toolchain: stable
-      - name: Verify license coherence
-        run: node scripts/check-license-coherence.mjs
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-        with:
-          tool: cargo-audit,cargo-deny
-      - name: Security & license dependency audit
-        run: |
-          cargo audit
-          cargo deny -L error check
       - name: Test before packaging
         run: cargo test --workspace --locked
-      - name: Verify python-worker
-        if: runner.os == 'Linux'
-        run: |
-          pip install --no-cache-dir --only-binary=:all: uv==0.11.7
-          uv lock --project python-worker --check
-          python3 -m unittest discover -s python-worker -v
       - name: Bundle VST3 / CLAP plugins
         run: cargo xtask bundle-all --release
       - name: Validate bundled CLAP plugins
@@ -125,7 +196,7 @@ jobs:
 
   publish:
     name: publish GitHub release
-    needs: build
+    needs: [resolve-and-audit, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -133,8 +204,24 @@ jobs:
       id-token: write
       attestations: write
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.resolve-and-audit.outputs.tag }}
+      COMMIT_SHA: ${{ needs.resolve-and-audit.outputs.commit_sha }}
     steps:
+      - name: Verify live tag commit matches workflow SHA before attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$COMMIT_SHA"
+          ref_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type')"
+          ref_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')"
+          if [ "$ref_type" = "tag" ]; then
+            ref_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.sha')"
+          fi
+          if [ "$ref_sha" != "$COMMIT_SHA" ]; then
+            echo "::error::Tag $TAG currently resolves to $ref_sha rather than built commit $COMMIT_SHA"
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -146,11 +233,17 @@ jobs:
           (cd dist && sha256sum *.zip > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
       - name: Attest build provenance (SLSA)
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/*.zip
             dist/SHA256SUMS.txt
+      - name: Verify provenance output was produced for bound commit
+        run: |
+          set -euo pipefail
+          test -n "${{ steps.attest.outputs.bundle-path }}"
+          test "$GITHUB_SHA" = "$COMMIT_SHA"
       - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}

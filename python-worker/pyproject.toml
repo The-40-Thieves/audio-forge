@@ -23,6 +23,10 @@ gpu = [
     "torch>=2.10.0; (sys_platform == 'win32' or sys_platform == 'linux') and (platform_machine == 'AMD64' or platform_machine == 'x86_64') and python_full_version < '3.15'",
     "torchvision>=0.25.0; (sys_platform == 'win32' or sys_platform == 'linux') and (platform_machine == 'AMD64' or platform_machine == 'x86_64') and python_full_version < '3.15'",
 ]
+colab = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+]
 dev = [
     "ruff>=0.17.2",
     "z3-solver>=5.3.1.0",
