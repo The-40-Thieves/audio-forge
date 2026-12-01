@@ -1822,8 +1822,6 @@ def run_yue2_remote(
     from gradio_client import Client
 
     download_dir = Path(tempfile.mkdtemp(prefix="forge_yue2_"))
-    if os.name != "nt":
-        os.chmod(download_dir, 0o700)
     client, bounded_dir = _init_yue2_client(Client, space_id, download_dir)
     ok = False
     try:

@@ -56,8 +56,7 @@ impl CompiledMidiTrack {
                 }
             }
         }
-        notes.sort_by_key(|n| (n.start_sample, n.end_sample, n.note_id));
-
+        notes.sort_by_key(|n| n.start_sample);
         let mut prefix_max_end = Vec::with_capacity(notes.len());
         let mut events = Vec::with_capacity(notes.len().saturating_mul(2));
         let mut running_max = 0_u64;
@@ -514,13 +513,11 @@ impl PolySynth {
         let upper = compiled
             .notes
             .partition_point(|n| n.start_sample <= timeline_pos);
-        let mut idx = upper;
-        while idx > 0 {
-            idx -= 1;
-            if compiled.prefix_max_end[idx] <= timeline_pos {
-                break;
-            }
-            let note = compiled.notes[idx];
+        let mut lower = upper;
+        while lower > 0 && compiled.prefix_max_end[lower - 1] > timeline_pos {
+            lower -= 1;
+        }
+        for note in &compiled.notes[lower..upper] {
             if note.end_sample > timeline_pos {
                 self.trigger_note(note.note_id, note.pitch, note.velocity);
             }

@@ -1327,6 +1327,30 @@ mod tests {
     }
 
     #[test]
+    fn compiled_midi_seek_preserves_dense_chord_voice_order() {
+        let mut clip = MidiClip::new(1, "DenseChord", 400);
+        clip.timeline_start_samples = 100;
+        clip.notes = (0_u64..17)
+            .map(|i| test_note(i + 1, 0, 200, (48 + i) as u8, 0.8))
+            .collect();
+        let clips = vec![clip];
+        let compiled = CompiledMidiTrack::compile(&clips);
+
+        let mut seq = PolySynth::new(48_000.0);
+        let mut jump = PolySynth::new(48_000.0);
+        for pos in 98..120 {
+            let s = seq.render_sample_compiled(&compiled, SynthPreset::PluckLead, pos);
+            if pos >= 100 {
+                let j = jump.render_sample_compiled(&compiled, SynthPreset::PluckLead, pos);
+                assert!(
+                    (s.0 - j.0).abs() < 1e-6 && (s.1 - j.1).abs() < 1e-6,
+                    "dense chord divergence at pos={pos}: seq={s:?}, jump={j:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compute_total_pdc_samples_matches_compiled_engine() {
         let sr = 48_000_u32;
         let cache = ClipCache::default();
