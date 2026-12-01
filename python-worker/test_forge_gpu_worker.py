@@ -906,6 +906,78 @@ class NewTasksTests(TestCase):
                 else:
                     os.environ["FORGE_MODEL_SHA256_MANIFEST"] = prev_manifest
 
+    @staticmethod
+    def _fake_separator_pkg(
+        calls: list[str],
+    ) -> tuple[types.ModuleType, types.ModuleType]:
+        class FakeSep:
+            def __init__(self, model_file_dir: str) -> None:
+                self.dir = Path(model_file_dir)
+
+            def download_model_files(self, filename: str) -> None:
+                calls.append(f"download:{filename}")
+                (self.dir / filename).write_bytes(b"downloaded-bytes")
+
+            def load_model(self, model_filename: str) -> None:
+                calls.append(f"load:{model_filename}")
+
+        fake_mod = types.ModuleType("audio_separator.separator")
+        fake_mod.Separator = FakeSep  # type: ignore[attr-defined]
+        fake_pkg = types.ModuleType("audio_separator")
+        fake_pkg.separator = fake_mod  # type: ignore[attr-defined]
+        return fake_pkg, fake_mod
+
+    def test_warm_cache_verifies_sha256_before_loading_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "models"
+            model_dir.mkdir()
+            calls: list[str] = []
+            fake_pkg, fake_mod = self._fake_separator_pkg(calls)
+            manifest = root / "sha256.json"
+            manifest.write_text(
+                json.dumps({worker.MEL_ROFORMER_VOCAL_MODEL: "0" * 64}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(
+                    os.environ, {"FORGE_MODEL_SHA256_MANIFEST": str(manifest)}
+                ),
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "audio_separator": fake_pkg,
+                        "audio_separator.separator": fake_mod,
+                    },
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    worker.run_warm_cache(
+                        profile="fast", model_dir=model_dir, verify_sha256=True
+                    )
+                self.assertEqual(calls, [f"download:{worker.MEL_ROFORMER_VOCAL_MODEL}"])
+                calls.clear()
+                good_sha = hashlib.sha256(b"downloaded-bytes").hexdigest()
+                manifest.write_text(
+                    json.dumps({worker.MEL_ROFORMER_VOCAL_MODEL: good_sha}),
+                    encoding="utf-8",
+                )
+                ok_res = worker.run_warm_cache(
+                    profile="fast", model_dir=model_dir, verify_sha256=True
+                )
+                self.assertEqual(calls, [f"load:{worker.MEL_ROFORMER_VOCAL_MODEL}"])
+                self.assertEqual(
+                    ok_res["verified"], {worker.MEL_ROFORMER_VOCAL_MODEL: True}
+                )
+                manifest.write_text("{}", encoding="utf-8")
+                unlisted = worker.run_warm_cache(
+                    profile="fast", model_dir=model_dir, verify_sha256=True
+                )
+                self.assertEqual(unlisted["verified"], {})
+                self.assertTrue(
+                    any("No SHA-256 entry" in w for w in unlisted["warnings"])  # type: ignore[attr-defined]
+                )
+
     def test_f0_track_autocorr_detects_220hz_and_rejects_bad_args(self) -> None:
         sr = 48_000
         dur_frames = int(sr * 0.4)

@@ -1865,13 +1865,68 @@ def run_list_models(
     }
 
 
+def _verify_cached_checkpoint(
+    filename: str,
+    cached_path: Path,
+    manifest: Mapping[str, str],
+    verified: dict[str, bool],
+    warnings: list[str],
+) -> None:
+    """Verify cached checkpoint bytes against SHA-256 manifest before model loading."""
+    expected = manifest.get(filename)
+    if expected is None:
+        warnings.append(
+            f"No SHA-256 entry in manifest for {filename}; skipping checksum enforcement"
+        )
+        return
+    digest = _file_sha256(cached_path)
+    ok = digest == expected
+    verified[filename] = ok
+    if not ok:
+        raise RuntimeError(
+            f"SHA-256 mismatch for {filename}: got {digest}, expected {expected}"
+        )
+
+
+def _warm_cache_step(
+    filename: str,
+    target_dir: Path,
+    sep: Any,
+    manifest: Mapping[str, str],
+    opts: tuple[bool, bool],
+    verified: dict[str, bool],
+    warnings: list[str],
+) -> None:
+    verify_sha256, dry_run = opts
+    cached_path = target_dir / filename
+    if verify_sha256:
+        if not dry_run and not cached_path.is_file() and sep is not None:
+            if hasattr(sep, "download_model_files"):
+                sep.download_model_files(filename)
+            if not cached_path.is_file():
+                raise RuntimeError(
+                    f"Cannot verify SHA-256 of {filename} before loading: missing {cached_path}"
+                )
+        if cached_path.is_file():
+            _verify_cached_checkpoint(
+                filename, cached_path, manifest, verified, warnings
+            )
+    if sep is not None:
+        sep.load_model(model_filename=filename)
+
+
 def run_warm_cache(
     profile: str = "studio",
     model_dir: Path | None = None,
     verify_sha256: bool = False,
     dry_run: bool = False,
 ) -> dict[str, object]:
-    """Pre-download verified checkpoints into model_dir and verify SHA-256 digests when configured."""
+    """Pre-download verified checkpoints into model_dir, verifying SHA-256 before loading.
+
+    When ``verify_sha256=True``, cached or newly downloaded checkpoint files are checked
+    against ``FORGE_MODEL_SHA256_MANIFEST`` prior to ``sep.load_model()``. Missing manifest
+    entries emit a warning and are omitted from ``verified``.
+    """
     target_dir = _default_model_dir(model_dir)
     manifest = _load_sha256_manifest()
     selected = _select_models_for_profile(profile)
@@ -1883,27 +1938,21 @@ def run_warm_cache(
         target_dir.mkdir(parents=True, exist_ok=True)
         from audio_separator.separator import Separator
 
-        sep = Separator(model_file_dir=str(target_dir))
+        sep: Any = Separator(model_file_dir=str(target_dir))
     else:
         sep = None
 
     for filename, _role, _mod_profile in selected:
-        if sep is not None:
-            sep.load_model(model_filename=filename)  # type: ignore[attr-defined]
+        _warm_cache_step(
+            filename,
+            target_dir,
+            sep,
+            manifest,
+            (verify_sha256, dry_run),
+            verified,
+            warnings,
+        )
         warmed.append(filename)
-        cached_path = target_dir / filename
-        if verify_sha256 and cached_path.is_file():
-            digest = _file_sha256(cached_path)
-            expected = manifest.get(filename)
-            if expected is not None:
-                ok = digest == expected
-                verified[filename] = ok
-                if not ok:
-                    raise RuntimeError(
-                        f"SHA-256 mismatch for {filename}: got {digest}, expected {expected}"
-                    )
-            else:
-                warnings.append(f"No SHA-256 entry in manifest for {filename}")
 
     return {
         "profile": profile,

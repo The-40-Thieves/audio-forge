@@ -310,26 +310,66 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn create_windows_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            let msg = format!(
+                "mklink /J failed ({}): {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                msg,
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn verify_junction_escape_rejected(
+        sb: &PathSandbox,
+        link: &Path,
+        setup: std::io::Result<()>,
+    ) -> Result<(), String> {
+        setup.map_err(|e| format!("junction fixture setup failed: {e}"))?;
+        let res = sb.resolve("junc\\victim.wav");
+        let _ = std::fs::remove_dir(link);
+        if res.is_ok() {
+            return Err("junction escape was unexpectedly accepted".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn junction_escaping_root_is_rejected() {
         let (dir, sb) = sandbox();
         let other = tempfile::tempdir().expect("tempdir");
         std::fs::write(other.path().join("victim.wav"), b"keep").expect("write");
         let link = dir.path().join("junc");
-        let status = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link.to_string_lossy(),
-                &other.path().to_string_lossy(),
-            ])
-            .status()
-            .expect("invoke mklink");
-        if status.success() {
-            let err = sb.resolve("junc\\victim.wav");
-            let _ = std::fs::remove_dir(&link);
-            assert!(err.is_err(), "junction escape should be rejected");
-        }
+        let setup = create_windows_junction(&link, other.path());
+        verify_junction_escape_rejected(&sb, &link, setup)
+            .expect("Windows junction test must create fixture and reject escape");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_junction_fixture_setup_fails_explicitly() {
+        let (dir, sb) = sandbox();
+        let link = dir.path().join("junc");
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied.");
+        let err = verify_junction_escape_rejected(&sb, &link, Err(denied))
+            .expect_err("denied fixture setup must fail instead of silently passing");
+        assert!(err.contains("fixture setup failed"), "{err}");
     }
 }

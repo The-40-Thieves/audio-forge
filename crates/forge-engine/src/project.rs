@@ -1215,3 +1215,16 @@ impl WaveformPeaks {
         }
     }
 }
+
+/// Resolves a clip's `source_path` against `project_dir` when it is relative.
+pub fn resolve_project_media_path(
+    source_path: &std::path::Path,
+    project_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if source_path.is_relative()
+        && let Some(dir) = project_dir.filter(|p| !p.as_os_str().is_empty())
+    {
+        return dir.join(source_path);
+    }
+    source_path.to_path_buf()
+}

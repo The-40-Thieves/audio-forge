@@ -214,7 +214,7 @@ impl StereoSpscRingBuffer {
         let w = self.write_pos.load(Ordering::Relaxed);
         let r_pos = self.read_pos.load(Ordering::Acquire);
         if w.wrapping_sub(r_pos) >= self.capacity() {
-            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            self.dropped_frames.fetch_add(1, Ordering::Release);
             return false;
         }
         let slot = w & self.mask;
@@ -246,9 +246,27 @@ impl StereoSpscRingBuffer {
         avail
     }
 
-    #[cfg(test)]
+    fn drain_into_preserving_time(
+        &self,
+        dst_l: &mut Vec<f64>,
+        dst_r: &mut Vec<f64>,
+        seen_dropped: &mut u64,
+    ) -> usize {
+        let drained = self.drain_into(dst_l, dst_r);
+        let total_dropped = self.dropped_frames();
+        let gap = total_dropped.saturating_sub(*seen_dropped);
+        if gap > 0 {
+            *seen_dropped = total_dropped;
+            let fill = usize::try_from(gap).unwrap_or(usize::MAX);
+            dst_l.resize(dst_l.len().saturating_add(fill), 0.0);
+            dst_r.resize(dst_r.len().saturating_add(fill), 0.0);
+            return drained.saturating_add(fill);
+        }
+        drained
+    }
+
     fn dropped_frames(&self) -> u64 {
-        self.dropped_frames.load(Ordering::Relaxed)
+        self.dropped_frames.load(Ordering::Acquire)
     }
 }
 
@@ -262,6 +280,7 @@ pub struct LiveAudioEngine {
     retire_rx: Option<Mutex<Receiver<RetiredResource>>>,
     headless_engine: Option<Mutex<ObjectOrientedEngine>>,
     last_project: Mutex<DawProject>,
+    last_cache_gen: AtomicU64,
     playing: Arc<AtomicBool>,
     playhead: Arc<AtomicU64>,
     seek_gen: Arc<AtomicU64>,
@@ -287,6 +306,7 @@ impl LiveAudioEngine {
         let meters = Arc::new(Mutex::new(init_meters));
 
         let compiled = ObjectOrientedEngine::compile(project, cache);
+        let init_cache_gen = cache.generation();
 
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
@@ -295,6 +315,7 @@ impl LiveAudioEngine {
                 retire_rx: None,
                 headless_engine: Some(Mutex::new(compiled)),
                 last_project: Mutex::new(project.clone()),
+                last_cache_gen: AtomicU64::new(init_cache_gen),
                 playing,
                 playhead,
                 seek_gen,
@@ -456,6 +477,7 @@ impl LiveAudioEngine {
             retire_rx: Some(Mutex::new(retire_rx)),
             headless_engine: None,
             last_project: Mutex::new(project.clone()),
+            last_cache_gen: AtomicU64::new(init_cache_gen),
             playing,
             playhead,
             seek_gen,
@@ -524,9 +546,10 @@ impl LiveAudioEngine {
     }
 
     fn reload_headless(&self, project: &DawProject, cache: &ClipCache) {
+        let cache_changed = cache.generation() != self.last_cache_gen.load(Ordering::Acquire);
         if let Some(headless) = &self.headless_engine {
             if let Ok(mut guard) = headless.lock()
-                && !guard.sync_mix_params(project)
+                && (cache_changed || !guard.sync_mix_params(project))
             {
                 let mut next = ObjectOrientedEngine::compile(project, cache);
                 next.set_playhead_samples(self.playhead_samples());
@@ -535,6 +558,8 @@ impl LiveAudioEngine {
             if let Ok(mut prev) = self.last_project.lock() {
                 *prev = project.clone();
             }
+            self.last_cache_gen
+                .store(cache.generation(), Ordering::Release);
         }
     }
 
@@ -557,7 +582,7 @@ impl LiveAudioEngine {
     ///
     /// Sends a zero-alloc in-place parameter swap when topology is unchanged; compiles a fresh
     /// [`ObjectOrientedEngine`] off-audio-thread and swaps it atomically when tracks, objects,
-    /// or FX slots change.
+    /// FX slots, or cached clip buffers change.
     pub fn reload_project(&self, project: &DawProject, cache: &ClipCache) {
         self.drain_retired();
         if let Ok(mut m) = self.meters.lock()
@@ -574,11 +599,12 @@ impl LiveAudioEngine {
             .lock()
             .map(|prev| ObjectOrientedEngine::topology_compatible(&prev, project))
             .unwrap_or(false);
+        let cache_changed = cache.generation() != self.last_cache_gen.load(Ordering::Acquire);
         let Some(mailbox) = &self.cmd_mailbox else {
             return;
         };
 
-        let mut force_replace = !topology_same;
+        let mut force_replace = !topology_same || cache_changed;
         for _ in 0..2 {
             if !force_replace
                 && let Ok(slot) = mailbox.lock()
@@ -600,6 +626,8 @@ impl LiveAudioEngine {
                 if let Ok(mut prev) = self.last_project.lock() {
                     *prev = project.clone();
                 }
+                self.last_cache_gen
+                    .store(cache.generation(), Ordering::Release);
             }
             break;
         }
@@ -641,6 +669,18 @@ fn render_converted_output<T, F>(
     }
 }
 
+/// Result of stopping and saving a live recording, including any producer ring-buffer overruns.
+pub struct RecordedTake {
+    pub buffer: AudioBuffer,
+    pub dropped_frames: u64,
+}
+
+struct CapturedAudioRaw {
+    left: Vec<f64>,
+    right: Vec<f64>,
+    dropped_frames: u64,
+}
+
 /// Real-time stereo audio recorder capturing from the default system input device via `cpal`.
 ///
 /// Uses a lock-free SPSC ring buffer between the real-time input callback and a background
@@ -648,7 +688,7 @@ fn render_converted_output<T, F>(
 pub struct LiveRecorder {
     stream: Option<cpal::Stream>,
     stop_flag: Arc<AtomicBool>,
-    collector: Option<JoinHandle<(Vec<f64>, Vec<f64>)>>,
+    collector: Option<JoinHandle<CapturedAudioRaw>>,
     input_sr: u32,
     start_timeline_samples: u64,
     track_idx: usize,
@@ -694,13 +734,20 @@ impl LiveRecorder {
             .spawn(move || {
                 let mut l = Vec::<f64>::with_capacity(init_cap);
                 let mut r = Vec::<f64>::with_capacity(init_cap);
+                let mut seen_dropped = 0_u64;
                 while !stop_consumer.load(Ordering::Acquire) {
-                    if ring_consumer.drain_into(&mut l, &mut r) == 0 {
+                    if ring_consumer.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped)
+                        == 0
+                    {
                         thread::sleep(Duration::from_millis(8));
                     }
                 }
-                ring_consumer.drain_into(&mut l, &mut r);
-                (l, r)
+                ring_consumer.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped);
+                CapturedAudioRaw {
+                    left: l,
+                    right: r,
+                    dropped_frames: seen_dropped,
+                }
             })
             .map_err(|e| ForgeError::AudioIo {
                 path: device_name.clone(),
@@ -818,11 +865,15 @@ impl LiveRecorder {
     }
 
     /// Stops recording, resamples to `target_sr` if needed, saves a 24-bit WAV to `output_wav`,
-    /// and returns the resulting [`AudioBuffer`].
-    pub fn stop_and_save(mut self, output_wav: &Path, target_sr: u32) -> Result<AudioBuffer> {
+    /// and returns both the saved [`AudioBuffer`] and any dropped frame count across overruns.
+    pub fn stop_and_save_with_status(
+        mut self,
+        output_wav: &Path,
+        target_sr: u32,
+    ) -> Result<RecordedTake> {
         self.stream = None;
         self.stop_flag.store(true, Ordering::Release);
-        let (l, r) = self
+        let captured = self
             .collector
             .take()
             .map(|h| {
@@ -832,14 +883,18 @@ impl LiveRecorder {
                 })
             })
             .transpose()?
-            .unwrap_or_default();
-        if l.is_empty() {
+            .unwrap_or(CapturedAudioRaw {
+                left: Vec::new(),
+                right: Vec::new(),
+                dropped_frames: 0,
+            });
+        if captured.left.is_empty() {
             return Err(ForgeError::AudioIo {
                 path: output_wav.display().to_string(),
                 message: "No audio frames were captured".to_string(),
             });
         }
-        let raw = AudioBuffer::from_channels(vec![l, r], self.input_sr)?;
+        let raw = AudioBuffer::from_channels(vec![captured.left, captured.right], self.input_sr)?;
         let converted = resample_buffer_sinc(&raw, target_sr)?;
         if let Some(parent) = output_wav.parent()
             && !parent.as_os_str().is_empty()
@@ -847,7 +902,18 @@ impl LiveRecorder {
             std::fs::create_dir_all(parent)?;
         }
         converted.save_wav(output_wav, 24)?;
-        Ok(converted)
+        Ok(RecordedTake {
+            buffer: converted,
+            dropped_frames: captured.dropped_frames,
+        })
+    }
+
+    /// Stops recording, resamples to `target_sr` if needed, saves a 24-bit WAV to `output_wav`,
+    /// and returns the resulting [`AudioBuffer`].
+    pub fn stop_and_save(self, output_wav: &Path, target_sr: u32) -> Result<AudioBuffer> {
+        Ok(self
+            .stop_and_save_with_status(output_wav, target_sr)?
+            .buffer)
     }
 }
 
@@ -965,5 +1031,98 @@ mod tests {
         }
         assert!(backlog.is_empty());
         assert_eq!(drained.len(), 3);
+    }
+
+    fn headless_engine_for_test(project: &DawProject, cache: &ClipCache) -> LiveAudioEngine {
+        LiveAudioEngine {
+            cmd_mailbox: None,
+            retire_rx: None,
+            headless_engine: Some(Mutex::new(ObjectOrientedEngine::compile(project, cache))),
+            last_project: Mutex::new(project.clone()),
+            last_cache_gen: AtomicU64::new(cache.generation()),
+            playing: Arc::new(AtomicBool::new(true)),
+            playhead: Arc::new(AtomicU64::new(0)),
+            seek_gen: Arc::new(AtomicU64::new(0)),
+            seek_target: Arc::new(AtomicU64::new(0)),
+            meters: Arc::new(Mutex::new(EngineMeters::default())),
+            _stream: None,
+            device_name: "TestHeadless".to_string(),
+            device_sample_rate: project.sample_rate,
+        }
+    }
+
+    fn render_headless_sample(eng: &LiveAudioEngine) -> f32 {
+        eng.seek(0);
+        let (mut l, mut r) = (vec![0.0_f32; 64], vec![0.0_f32; 64]);
+        eng.headless_engine
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .render_block(&mut l, &mut r);
+        l[32]
+    }
+
+    #[test]
+    fn reload_project_refreshes_replaced_clip_and_keeps_param_edits_in_place() {
+        let clip_path = std::path::PathBuf::from("vocals.wav");
+        let mut proj = DawProject::new("ReloadTest", 48_000, 120.0);
+        proj.master_inserts.clear();
+        let obj = crate::AudioObject::new(proj.alloc_id(), "Vocals", clip_path.clone(), 4_096);
+        proj.tracks[0].objects.push(obj);
+        let mut cache = ClipCache::default();
+        cache.insert_memory_clip(
+            clip_path.clone(),
+            AudioBuffer::from_channels(vec![vec![0.1; 4_096]; 2], 48_000).expect("buf1"),
+        );
+        let eng = headless_engine_for_test(&proj, &cache);
+        let init_s = render_headless_sample(&eng);
+        assert!(init_s > 0.05 && init_s <= 0.15, "init_s={init_s}");
+
+        let gen_before = cache.generation();
+        proj.tracks[0].gain_db = -6.0;
+        eng.reload_project(&proj, &cache);
+        assert_eq!(cache.generation(), gen_before);
+        let param_s = render_headless_sample(&eng);
+        assert!(
+            (param_s / init_s - 0.501_187).abs() < 1e-3,
+            "param_s={param_s}"
+        );
+
+        cache.insert_memory_clip(
+            clip_path,
+            AudioBuffer::from_channels(vec![vec![0.8; 4_096]; 2], 48_000).expect("buf2"),
+        );
+        eng.reload_project(&proj, &cache);
+        let mut offline = ObjectOrientedEngine::compile(&proj, &cache);
+        let (mut off_l, mut off_r) = (vec![0.0_f32; 64], vec![0.0_f32; 64]);
+        offline.render_block(&mut off_l, &mut off_r);
+        let reloaded_s = render_headless_sample(&eng);
+        assert!(
+            (reloaded_s - off_l[32]).abs() < 1e-6,
+            "{reloaded_s} vs {}",
+            off_l[32]
+        );
+    }
+
+    #[test]
+    fn recording_overrun_preserves_elapsed_time_and_reports_dropouts() {
+        let ring = StereoSpscRingBuffer::new(1024);
+        for _ in 0..1024 {
+            assert!(ring.push_stereo(0.5, 0.5));
+        }
+        for _ in 0..128 {
+            assert!(!ring.push_stereo(0.25, 0.25));
+        }
+        let (mut l, mut r, mut seen_dropped) = (Vec::new(), Vec::new(), 0_u64);
+        ring.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped);
+        for _ in 0..64 {
+            assert!(ring.push_stereo(-0.5, -0.5));
+        }
+        ring.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped);
+        assert_eq!(seen_dropped, 128);
+        assert_eq!(l.len(), 1024 + 128 + 64);
+        assert!(l[1024..1024 + 128].iter().all(|&s| s == 0.0));
+        assert!(l[1024 + 128..].iter().all(|&s| (s + 0.5).abs() < 1e-6));
     }
 }

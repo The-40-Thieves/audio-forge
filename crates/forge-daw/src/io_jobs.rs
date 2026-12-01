@@ -39,6 +39,7 @@ pub(crate) enum IoJobOutcome {
         track_idx: usize,
         start_samples: u64,
         obj_id: u64,
+        dropped_frames: u64,
     },
 }
 
@@ -53,6 +54,7 @@ pub(crate) fn unique_job_media_dir(
 
 pub(crate) fn load_project_and_clips(path: &Path) -> Result<IoJobOutcome, String> {
     let loaded = DawProject::load_from_file(path).map_err(|e| format!("Load failed: {e}"))?;
+    let proj_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let mut cache = ClipCache::default();
     let mut clips = Vec::new();
     let mut missing_clips = Vec::new();
@@ -61,7 +63,12 @@ pub(crate) fn load_project_and_clips(path: &Path) -> Result<IoJobOutcome, String
             if cache.get_clip(&obj.source_path).is_some() {
                 continue;
             }
-            match cache.load_clip_for_rate(&obj.source_path, loaded.sample_rate) {
+            let disk_path = forge_engine::resolve_project_media_path(&obj.source_path, proj_dir);
+            match cache.load_clip_from_path_for_rate(
+                obj.source_path.clone(),
+                &disk_path,
+                loaded.sample_rate,
+            ) {
                 Ok(buf) => clips.push((obj.source_path.clone(), (*buf).clone())),
                 Err(_) => missing_clips.push(obj.source_path.clone()),
             }
@@ -221,15 +228,16 @@ impl ForgeDawApp {
             eng.set_playing(false);
         }
         self.start_io_job("Saving live recording", move || {
-            let buf = rec
-                .stop_and_save(&out_wav, target_sr)
+            let take = rec
+                .stop_and_save_with_status(&out_wav, target_sr)
                 .map_err(|e| format!("Recording failed: {e}"))?;
             Ok(IoJobOutcome::SavedRecording {
                 path: out_wav,
-                buf,
+                buf: take.buffer,
                 track_idx,
                 start_samples,
                 obj_id,
+                dropped_frames: take.dropped_frames,
             })
         });
         Ok(())
@@ -273,6 +281,7 @@ impl ForgeDawApp {
     ) {
         let prev = self.project.clone();
         self.project = project;
+        self.project_path_buf = path.display().to_string();
         for (clip_path, buf) in clips {
             self.cache.insert_memory_clip(clip_path, buf);
         }
@@ -295,6 +304,7 @@ impl ForgeDawApp {
         track_idx: usize,
         start_samples: u64,
         obj_id: u64,
+        dropped_frames: u64,
     ) {
         let prev = self.project.clone();
         if self.project.tracks.is_empty() {
@@ -312,11 +322,15 @@ impl ForgeDawApp {
         self.project.tracks[tr_idx].objects.push(obj);
         self.selected_object_id = Some(obj_id);
         self.commit_project_change(prev);
-        self.status_line = format!(
-            "Recorded {:.2}s onto track {}",
-            (len as f64) / f64::from(self.project.sample_rate.max(1)),
-            tr_idx + 1
-        );
+        let secs = (len as f64) / f64::from(self.project.sample_rate.max(1));
+        self.status_line = if dropped_frames > 0 {
+            format!(
+                "WARNING: Recorded {secs:.2}s onto track {} ({dropped_frames} dropped frame(s) filled with silence)",
+                tr_idx + 1
+            )
+        } else {
+            format!("Recorded {secs:.2}s onto track {}", tr_idx + 1)
+        };
     }
 
     fn apply_io_outcome(&mut self, outcome: IoJobOutcome) {
@@ -362,8 +376,16 @@ impl ForgeDawApp {
                 track_idx,
                 start_samples,
                 obj_id,
+                dropped_frames,
             } => {
-                self.apply_saved_recording(path, buf, track_idx, start_samples, obj_id);
+                self.apply_saved_recording(
+                    path,
+                    buf,
+                    track_idx,
+                    start_samples,
+                    obj_id,
+                    dropped_frames,
+                );
             }
         }
     }
@@ -390,5 +412,45 @@ impl ForgeDawApp {
                 self.status_line = "Background I/O worker terminated unexpectedly".to_string();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_project_resolves_relative_media_against_project_dir() {
+        let dir = tempfile::tempdir().expect("proj dir");
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(&media).expect("media dir");
+        let wav_path = media.join("clip.wav");
+        AudioBuffer::from_channels(vec![vec![0.75; 4_800]; 2], 48_000)
+            .expect("buf")
+            .save_wav(&wav_path, 24)
+            .expect("save");
+        let mut proj = DawProject::new("PortableProj", 48_000, 120.0);
+        let rel_path = PathBuf::from("media").join("clip.wav");
+        let obj_id = proj.alloc_id();
+        proj.tracks[0]
+            .objects
+            .push(AudioObject::new(obj_id, "Clip", rel_path.clone(), 4_800));
+        let proj_path = dir.path().join("session.forgeproj");
+        proj.save_to_file(&proj_path).expect("save proj");
+
+        let IoJobOutcome::LoadedProject {
+            clips,
+            missing_clips,
+            project,
+            ..
+        } = load_project_and_clips(&proj_path).expect("load project")
+        else {
+            panic!("expected LoadedProject");
+        };
+        assert!(missing_clips.is_empty(), "{missing_clips:?}");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].0, rel_path);
+        assert!((clips[0].1.channels[0][100] - 0.75).abs() < 1e-4);
+        assert_eq!(project.tracks[0].objects[0].source_path, rel_path);
     }
 }

@@ -16,7 +16,7 @@ pub mod midi;
 pub mod project;
 pub mod renderer;
 
-pub use audio_io::{LiveAudioEngine, LiveRecorder};
+pub use audio_io::{LiveAudioEngine, LiveRecorder, RecordedTake};
 pub use forge_dsp::{BeatGridReport, TempoPoint, analyze_beat_grid, resample_buffer_sinc};
 pub use fx::FxProcessor;
 pub use midi::{MidiClip, MidiNote, PolySynth, SynthPreset};
@@ -24,6 +24,7 @@ pub use project::{
     AudioObject, AutomationLane, AutomationPoint, AuxBus, DawProject, DawProjectSummary, FadeCurve,
     FxSlotConfig, MAX_PROJECT_JSON_BYTES, MAX_TEMPO_POINTS, MAX_UNDO_DEPTH, ObjectEq3,
     PROJECT_SCHEMA_VERSION, TimelineMarker, Track, TrackSend, UndoStack, WaveformPeaks,
+    resolve_project_media_path,
 };
 pub use renderer::{ClipCache, EngineMeters, ObjectOrientedEngine, resample_buffer_linear};
 
