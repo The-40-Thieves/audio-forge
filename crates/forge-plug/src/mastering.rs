@@ -569,14 +569,13 @@ impl ForgePhaseAndMatchPlug {
         (combined, bode_32)
     }
 
-    pub(crate) fn process_slices(
+    fn sync_block_alignment_and_eq(
         &mut self,
         samples_len: usize,
-        main_slices: &mut [&mut [f32]],
-        sc_pair: Option<(&[f32], &[f32])>,
+        has_sc: bool,
         auto_align: bool,
-    ) {
-        let (delay, inv) = if auto_align && sc_pair.is_some() {
+    ) -> (bool, [f32; 32]) {
+        let (delay, inv) = if auto_align && has_sc {
             (self.auto_delay, self.auto_invert)
         } else {
             (
@@ -592,7 +591,18 @@ impl ForgePhaseAndMatchPlug {
         let (combined, bode_32) = self.build_combined_eq_and_bode(eq_amt);
         self.phase_dsp.set_alignment(delay, inv);
         self.eq_dsp.set_gains(&combined, eq_amt);
+        (use_agc, bode_32)
+    }
 
+    pub(crate) fn process_slices(
+        &mut self,
+        samples_len: usize,
+        main_slices: &mut [&mut [f32]],
+        sc_pair: Option<(&[f32], &[f32])>,
+        auto_align: bool,
+    ) {
+        let (use_agc, bode_32) =
+            self.sync_block_alignment_and_eq(samples_len, sc_pair.is_some(), auto_align);
         for i in 0..samples_len {
             let in_l = main_slices
                 .first()

@@ -1064,23 +1064,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_spacer_track_insert_sidechain_pdc_aligned() {
-        let frames = 28_000_usize;
-        let mut cache = ClipCache::default();
-        let bed_path = PathBuf::from("mem://tr_sc_bed.wav");
-        let key_path = PathBuf::from("mem://tr_sc_key.wav");
-        cache.insert_memory_clip(bed_path.clone(), sine_clip(48_000, frames, 1_000.0, 0.5));
-        let mut key_ch = vec![0.0_f64; frames];
-        for (i, s) in key_ch.iter_mut().enumerate().skip(16_000) {
-            *s = 0.7 * (2.0 * PI * 1_000.0 * (i as f64) / 48_000.0).sin();
-        }
-        cache.insert_memory_clip(
-            key_path.clone(),
-            AudioBuffer::from_channels(vec![key_ch.clone(), key_ch], 48_000).unwrap(),
-        );
-
-        let zero_soothe = FxSlotConfig::OpenSoothe {
+    fn open_soothe_passthrough_slot() -> FxSlotConfig {
+        FxSlotConfig::OpenSoothe {
             bypass: false,
             sensitivity_db: 0.0,
             max_depth_db: 0.0,
@@ -1091,7 +1076,27 @@ mod tests {
             mid_side_balance: 0.0,
             stereo_link: 1.0,
             hard_mode: false,
-        };
+        }
+    }
+
+    fn build_track_insert_sidechain_project(
+        cache: &mut ClipCache,
+        frames: usize,
+        key_muted: bool,
+    ) -> DawProject {
+        let (bed_path, key_path) = (
+            PathBuf::from("mem://tr_sc_bed.wav"),
+            PathBuf::from("mem://tr_sc_key.wav"),
+        );
+        cache.insert_memory_clip(bed_path.clone(), sine_clip(48_000, frames, 1_000.0, 0.5));
+        let mut key_ch = vec![0.0_f64; frames];
+        for (i, s) in key_ch.iter_mut().enumerate().skip(16_000) {
+            *s = 0.7 * (2.0 * PI * 1_000.0 * (i as f64) / 48_000.0).sin();
+        }
+        cache.insert_memory_clip(
+            key_path.clone(),
+            AudioBuffer::from_channels(vec![key_ch.clone(), key_ch], 48_000).unwrap(),
+        );
         let mut proj = DawProject::new("TrackInsertScAlign", 48_000, 120.0);
         proj.master_inserts.clear();
         proj.aux_buses.clear();
@@ -1099,7 +1104,7 @@ mod tests {
         proj.tracks[0]
             .objects
             .push(AudioObject::new(10, "Bed", bed_path, frames as u64));
-        proj.tracks[0].inserts.push(zero_soothe);
+        proj.tracks[0].inserts.push(open_soothe_passthrough_slot());
         proj.tracks[0].inserts.push(FxSlotConfig::OpenSpacer {
             bypass: false,
             amount: 1.0,
@@ -1114,12 +1119,18 @@ mod tests {
             .objects
             .push(AudioObject::new(11, "Key", key_path, frames as u64));
         proj.tracks[1].gain_db = -60.0;
+        proj.tracks[1].mute = key_muted;
+        proj
+    }
 
-        proj.tracks[1].mute = true;
+    #[test]
+    fn open_spacer_track_insert_sidechain_pdc_aligned() {
+        let frames = 28_000_usize;
+        let mut cache = ClipCache::default();
+        let mut proj = build_track_insert_sidechain_project(&mut cache, frames, true);
         let muted = ObjectOrientedEngine::bounce_offline(&proj, &cache, frames).unwrap();
         proj.tracks[1].mute = false;
         let active = ObjectOrientedEngine::bounce_offline(&proj, &cache, frames).unwrap();
-
         let rms = |buf: &AudioBuffer, a: usize, b: usize| -> f64 {
             let sl = &buf.channels[0][a..b];
             (sl.iter().map(|v| v * v).sum::<f64>() / (sl.len() as f64)).sqrt()
@@ -1184,6 +1195,42 @@ mod tests {
             "expected smooth mute ramp: last={last_unmuted}, first_after={}, tail={}",
             l[0],
             l[511]
+        );
+    }
+
+    #[test]
+    fn loop_boundary_crossfade_avoids_discontinuity_click() {
+        let sr = 48_000_u32;
+        let frames = 1024_usize;
+        let mut cache = ClipCache::default();
+        let clip_path = PathBuf::from("mem://loop_dc.wav");
+        let dc = vec![0.8_f64; frames];
+        cache.insert_memory_clip(
+            clip_path.clone(),
+            AudioBuffer::from_channels(vec![dc.clone(), dc], sr).unwrap(),
+        );
+        let mut proj = DawProject::new("LoopFade", sr, 120.0);
+        proj.master_inserts.clear();
+        proj.loop_enabled = true;
+        proj.loop_start_samples = 0;
+        proj.loop_end_samples = 512;
+        proj.tracks[0]
+            .objects
+            .push(AudioObject::new(10, "DC", clip_path, frames as u64));
+        let mut engine = ObjectOrientedEngine::compile(&proj, &cache);
+
+        let mut l = vec![0.0_f32; 700];
+        let mut r = vec![0.0_f32; 700];
+        engine.render_block(&mut l, &mut r);
+
+        let max_delta = l[440..585]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_delta < 0.05,
+            "loop wrap discontinuity click detected: max_delta={max_delta}, around wrap={:?}",
+            &l[509..516]
         );
     }
 }

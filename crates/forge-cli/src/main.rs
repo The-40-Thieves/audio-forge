@@ -631,30 +631,8 @@ fn try_dispatch_restore(command: Commands) -> anyhow::Result<Option<Commands>> {
     }
 }
 
-fn dispatch_mix_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
+fn dispatch_mix_creative(command: Commands) -> anyhow::Result<Option<Commands>> {
     match command {
-        Commands::Audit { input, json } => run_audit_cli(&input, json)?,
-        Commands::SpatialQc {
-            input,
-            layout,
-            no_render,
-            json,
-        } => run_spatial_qc_cli(&input, &layout, no_render, json)?,
-        Commands::Unmask {
-            target,
-            sidechain,
-            output,
-            mode,
-            delta_listen,
-            mid_side,
-        } => run_unmask_cli(&target, &sidechain, &output, &mode, delta_listen, mid_side)?,
-        Commands::PhaseAlign {
-            reference,
-            target,
-            output,
-            vocal_dtw,
-            elastic,
-        } => run_phase_align_cli(&reference, &target, &output, vocal_dtw, elastic)?,
         Commands::Vocal {
             input,
             output_dir,
@@ -662,14 +640,16 @@ fn dispatch_mix_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
             retune,
             harmonize,
             align_to,
-        } => run_vocal_cli(
-            &input,
-            &output_dir,
-            &scale,
-            retune,
-            harmonize,
-            align_to.as_deref(),
-        )?,
+        } => {
+            run_vocal_cli(
+                &input,
+                &output_dir,
+                &scale,
+                retune,
+                harmonize,
+                align_to.as_deref(),
+            )?;
+        }
         Commands::Theory {
             chords,
             style,
@@ -678,16 +658,53 @@ fn dispatch_mix_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
             output_midi,
             output_abc,
             abc_input,
-        } => run_theory_cli(TheoryCliArgs {
-            chords,
-            style,
-            groove,
-            bpm,
-            output_midi,
-            output_abc,
-            abc_input,
-        })?,
+        } => {
+            run_theory_cli(TheoryCliArgs {
+                chords,
+                style,
+                groove,
+                bpm,
+                output_midi,
+                output_abc,
+                abc_input,
+            })?;
+        }
         other => return Ok(Some(other)),
+    }
+    Ok(None)
+}
+
+fn dispatch_mix_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
+    match command {
+        Commands::Audit { input, json } => run_audit_cli(&input, json)?,
+        Commands::SpatialQc {
+            input,
+            layout,
+            no_render,
+            json,
+        } => {
+            run_spatial_qc_cli(&input, &layout, no_render, json)?;
+        }
+        Commands::Unmask {
+            target,
+            sidechain,
+            output,
+            mode,
+            delta_listen,
+            mid_side,
+        } => {
+            run_unmask_cli(&target, &sidechain, &output, &mode, delta_listen, mid_side)?;
+        }
+        Commands::PhaseAlign {
+            reference,
+            target,
+            output,
+            vocal_dtw,
+            elastic,
+        } => {
+            run_phase_align_cli(&reference, &target, &output, vocal_dtw, elastic)?;
+        }
+        other => return dispatch_mix_creative(other),
     }
     Ok(None)
 }
@@ -1055,67 +1072,83 @@ fn run_theory_cli(a: TheoryCliArgs) -> anyhow::Result<()> {
     write_theory_outputs(&a, &reharm, &chord_notes, &bass_notes)
 }
 
-fn dispatch_delivery_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
-    match command {
-        Commands::Master {
-            input,
-            output,
-            target_lufs,
-            ceiling_dbtp,
-            reference,
-            genre,
-            isrc,
-            title,
-            artist,
-        } => run_master_cli(MasterCliArgs {
-            input,
-            output,
-            target_lufs,
-            ceiling_dbtp,
-            reference,
-            genre,
-            isrc,
-            title,
-            artist,
-        })?,
-        Commands::Deliver {
-            input,
-            output,
-            target,
-            lufs,
-            ceiling_dbtp,
-            no_repair,
-            no_defizz,
-            vocal,
-            reference,
-            genre,
-            limiter_style,
-            channel_link,
-            dither,
-            dither_bits,
-            ai_track,
-            hpss_shimmer,
-        } => run_deliver_cli(DeliverCliArgs {
-            input,
-            output,
-            target,
-            lufs,
-            ceiling_dbtp,
-            no_repair,
-            no_defizz,
-            vocal,
-            reference,
-            genre,
-            limiter_style,
-            channel_link,
-            dither,
-            dither_bits,
-            ai_track,
-            hpss_shimmer,
-        })?,
-        other => return Ok(Some(other)),
-    }
+fn dispatch_master_variant(command: Commands) -> anyhow::Result<Option<Commands>> {
+    let Commands::Master {
+        input,
+        output,
+        target_lufs,
+        ceiling_dbtp,
+        reference,
+        genre,
+        isrc,
+        title,
+        artist,
+    } = command
+    else {
+        return Ok(Some(command));
+    };
+    run_master_cli(MasterCliArgs {
+        input,
+        output,
+        target_lufs,
+        ceiling_dbtp,
+        reference,
+        genre,
+        isrc,
+        title,
+        artist,
+    })?;
     Ok(None)
+}
+
+fn dispatch_deliver_variant(command: Commands) -> anyhow::Result<Option<Commands>> {
+    let Commands::Deliver {
+        input,
+        output,
+        target,
+        lufs,
+        ceiling_dbtp,
+        no_repair,
+        no_defizz,
+        vocal,
+        reference,
+        genre,
+        limiter_style,
+        channel_link,
+        dither,
+        dither_bits,
+        ai_track,
+        hpss_shimmer,
+    } = command
+    else {
+        return Ok(Some(command));
+    };
+    run_deliver_cli(DeliverCliArgs {
+        input,
+        output,
+        target,
+        lufs,
+        ceiling_dbtp,
+        no_repair,
+        no_defizz,
+        vocal,
+        reference,
+        genre,
+        limiter_style,
+        channel_link,
+        dither,
+        dither_bits,
+        ai_track,
+        hpss_shimmer,
+    })?;
+    Ok(None)
+}
+
+fn dispatch_delivery_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
+    let Some(rem) = dispatch_master_variant(command)? else {
+        return Ok(None);
+    };
+    dispatch_deliver_variant(rem)
 }
 
 fn dispatch_studio_cli(command: Commands) -> anyhow::Result<Option<Commands>> {
@@ -1200,6 +1233,51 @@ fn run_lyria_cli(prompt: &str, output: &std::path::Path, model: &str) -> anyhow:
     Ok(())
 }
 
+fn dispatch_separate_variant(command: Commands) -> anyhow::Result<Option<Commands>> {
+    let Commands::Separate {
+        input,
+        output_dir,
+        stems,
+        quality,
+        no_dereverb,
+        drum_sep,
+        split_lead_backing,
+        split_male_female,
+        split_guitar,
+        split_orchestral,
+        split_crowd,
+        all_stems,
+        restore,
+        debleed,
+        de_aspiration,
+        dereverb_echo,
+        backend,
+    } = command
+    else {
+        return Ok(Some(command));
+    };
+    run_separate_cmd(SeparateCliArgs {
+        input,
+        output_dir,
+        stems,
+        quality,
+        no_dereverb,
+        drum_sep,
+        split_lead_backing,
+        split_male_female,
+        split_guitar,
+        split_orchestral,
+        split_crowd,
+        all_stems,
+        restore,
+        debleed,
+        de_aspiration,
+        dereverb_echo,
+        backend,
+    })?;
+    Ok(None)
+}
+
 fn dispatch_worker_ai(command: Commands) -> anyhow::Result<Option<Commands>> {
     match command {
         Commands::Denoise {
@@ -1208,13 +1286,15 @@ fn dispatch_worker_ai(command: Commands) -> anyhow::Result<Option<Commands>> {
             backend,
             attenuation_limit_db,
             timeout_secs,
-        } => run_denoise_cli(
-            &input,
-            &output_dir,
-            &backend,
-            attenuation_limit_db,
-            timeout_secs,
-        )?,
+        } => {
+            run_denoise_cli(
+                &input,
+                &output_dir,
+                &backend,
+                attenuation_limit_db,
+                timeout_secs,
+            )?;
+        }
         Commands::Transcribe {
             input,
             output_dir,
@@ -1227,49 +1307,12 @@ fn dispatch_worker_ai(command: Commands) -> anyhow::Result<Option<Commands>> {
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
-        Commands::Separate {
-            input,
-            output_dir,
-            stems,
-            quality,
-            no_dereverb,
-            drum_sep,
-            split_lead_backing,
-            split_male_female,
-            split_guitar,
-            split_orchestral,
-            split_crowd,
-            all_stems,
-            restore,
-            debleed,
-            de_aspiration,
-            dereverb_echo,
-            backend,
-        } => run_separate_cmd(SeparateCliArgs {
-            input,
-            output_dir,
-            stems,
-            quality,
-            no_dereverb,
-            drum_sep,
-            split_lead_backing,
-            split_male_female,
-            split_guitar,
-            split_orchestral,
-            split_crowd,
-            all_stems,
-            restore,
-            debleed,
-            de_aspiration,
-            dereverb_echo,
-            backend,
-        })?,
-        other => return Ok(Some(other)),
+        other => return dispatch_separate_variant(other),
     }
     Ok(None)
 }
 
-fn dispatch_worker_analysis(command: Commands) -> anyhow::Result<()> {
+fn dispatch_worker_enhancement(command: Commands) -> anyhow::Result<Option<Commands>> {
     match command {
         Commands::Daw { action } => run_daw_cli(action)?,
         Commands::NeuralRestore {
@@ -1279,14 +1322,16 @@ fn dispatch_worker_analysis(command: Commands) -> anyhow::Result<()> {
             prompt,
             chunk_secs,
             timeout_secs,
-        } => run_neural_restore_cli(
-            &input,
-            &output_dir,
-            &backend,
-            prompt.as_deref(),
-            chunk_secs,
-            timeout_secs,
-        )?,
+        } => {
+            run_neural_restore_cli(
+                &input,
+                &output_dir,
+                &backend,
+                prompt.as_deref(),
+                chunk_secs,
+                timeout_secs,
+            )?;
+        }
         Commands::VocalRescue {
             input,
             output_dir,
@@ -1295,35 +1340,53 @@ fn dispatch_worker_analysis(command: Commands) -> anyhow::Result<()> {
             no_dereverb,
             no_de_aspiration,
             timeout_secs,
-        } => run_vocal_rescue_cli(
-            &input,
-            &output_dir,
-            &backend,
-            reference_voice.as_deref(),
-            no_dereverb,
-            no_de_aspiration,
-            timeout_secs,
-        )?,
+        } => {
+            run_vocal_rescue_cli(
+                &input,
+                &output_dir,
+                &backend,
+                reference_voice.as_deref(),
+                no_dereverb,
+                no_de_aspiration,
+                timeout_secs,
+            )?;
+        }
+        other => return Ok(Some(other)),
+    }
+    Ok(None)
+}
+
+fn dispatch_worker_analysis(command: Commands) -> anyhow::Result<()> {
+    let Some(rem) = dispatch_worker_enhancement(command)? else {
+        return Ok(());
+    };
+    match rem {
         Commands::BeatTrack {
             input,
             hint_bpm,
             backend,
             timeout_secs,
-        } => run_beat_track_cli(&input, hint_bpm, &backend, timeout_secs)?,
+        } => {
+            run_beat_track_cli(&input, hint_bpm, &backend, timeout_secs)?;
+        }
         Commands::Evaluate {
             input,
             reference,
             vocal,
             backend,
             timeout_secs,
-        } => run_evaluate_cli(&input, reference.as_deref(), vocal, &backend, timeout_secs)?,
+        } => {
+            run_evaluate_cli(&input, reference.as_deref(), vocal, &backend, timeout_secs)?;
+        }
         Commands::F0Track {
             input,
             backend,
             hop_secs,
             timeout_secs,
             json,
-        } => run_f0_track_cli(&input, &backend, hop_secs, timeout_secs, json)?,
+        } => {
+            run_f0_track_cli(&input, &backend, hop_secs, timeout_secs, json)?;
+        }
         _ => unreachable!("all CLI commands handled across dispatch stages"),
     }
     Ok(())
@@ -2554,14 +2617,52 @@ mod tests {
         }
     }
 
+    fn write_test_stereo_sine(
+        dir: &std::path::Path,
+        name: &str,
+        frames: u32,
+    ) -> std::path::PathBuf {
+        let wav = dir.join(name);
+        let sr = 48_000_u32;
+        let samples: Vec<f64> = (0..frames)
+            .map(|i| 0.35 * (2.0 * std::f64::consts::PI * 220.0 * (i as f64) / f64::from(sr)).sin())
+            .collect();
+        AudioBuffer::from_channels(vec![samples.clone(), samples], sr)
+            .expect("buf")
+            .save_wav(&wav, 24)
+            .expect("save");
+        wav
+    }
+
+    fn run_cli_args(args: &[&str]) -> anyhow::Result<()> {
+        let parsed = Cli::try_parse_from(args).expect("clap parse");
+        run_cli(parsed)
+    }
+
+    fn assert_cli_cases_rejected(cases: &[&[&str]]) {
+        for bad_cmd in cases {
+            assert!(
+                Cli::try_parse_from(*bad_cmd).is_err(),
+                "{bad_cmd:?} must be rejected"
+            );
+        }
+    }
+
     #[test]
-    fn wave4_cli_bounds_and_enum_choices_are_validated() {
-        for bad_cmd in [
-            vec![
+    fn wave4_cli_value_parser_audio_bounds_rejected() {
+        assert_cli_cases_rejected(&[
+            &[
                 "forge", "restore", "in.wav", "-o", "out.wav", "--hum-hz", "500",
             ],
-            vec!["forge", "vocal", "in.wav", "-o", "out", "--retune", "1.5"],
-            vec![
+            &["forge", "vocal", "in.wav", "-o", "out", "--retune", "1.5"],
+            &["forge", "f0-track", "in.wav", "--hop-secs", "0.0001"],
+        ]);
+    }
+
+    #[test]
+    fn wave4_cli_value_parser_delivery_bounds_rejected() {
+        assert_cli_cases_rejected(&[
+            &[
                 "forge",
                 "deliver",
                 "in.wav",
@@ -2570,7 +2671,7 @@ mod tests {
                 "--dither-bits",
                 "32",
             ],
-            vec![
+            &[
                 "forge",
                 "deliver",
                 "in.wav",
@@ -2579,7 +2680,7 @@ mod tests {
                 "--channel-link",
                 "-0.2",
             ],
-            vec![
+            &[
                 "forge",
                 "master",
                 "in.wav",
@@ -2588,7 +2689,7 @@ mod tests {
                 "--target-lufs",
                 "2.0",
             ],
-            vec![
+            &[
                 "forge",
                 "master",
                 "in.wav",
@@ -2597,94 +2698,39 @@ mod tests {
                 "--ceiling-dbtp",
                 "1.0",
             ],
-            vec!["forge", "f0-track", "in.wav", "--hop-secs", "0.0001"],
-        ] {
-            assert!(
-                Cli::try_parse_from(&bad_cmd).is_err(),
-                "{bad_cmd:?} must be rejected by value_parser"
-            );
-        }
+        ]);
+    }
 
+    #[test]
+    fn wave4_cli_unknown_enum_choices_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wav = dir.path().join("tone.wav");
-        let sr = 48_000_u32;
-        let samples: Vec<f64> = (0..(sr / 2))
-            .map(|i| 0.3 * (2.0 * std::f64::consts::PI * 220.0 * (i as f64) / f64::from(sr)).sin())
-            .collect();
-        AudioBuffer::from_channels(vec![samples.clone(), samples], sr)
-            .expect("buf")
-            .save_wav(&wav, 24)
-            .expect("save");
-        let out_wav = dir.path().join("out.wav");
-
+        let wav = write_test_stereo_sine(dir.path(), "tone.wav", 24_000);
+        let w = wav.to_str().unwrap();
+        let out = dir.path().join("out.wav");
+        let o = out.to_str().unwrap();
+        let bad_mid = dir.path().join("bad.mid");
+        let m = bad_mid.to_str().unwrap();
         for bad_exec in [
-            vec![
-                "forge",
-                "unmask",
-                wav.to_str().unwrap(),
-                "-s",
-                wav.to_str().unwrap(),
-                "-o",
-                out_wav.to_str().unwrap(),
-                "--mode",
-                "guitar",
-            ],
-            vec![
-                "forge",
-                "theory",
-                "-o",
-                dir.path().join("bad.mid").to_str().unwrap(),
-                "--style",
-                "baroque",
-            ],
-            vec![
-                "forge",
-                "theory",
-                "-o",
-                dir.path().join("bad2.mid").to_str().unwrap(),
-                "--groove",
-                "waltz",
-            ],
-            vec![
-                "forge",
-                "master",
-                wav.to_str().unwrap(),
-                "-o",
-                out_wav.to_str().unwrap(),
-                "--genre",
-                "polka",
-            ],
+            &["forge", "unmask", w, "-s", w, "-o", o, "--mode", "guitar"][..],
+            &["forge", "theory", "-o", m, "--style", "baroque"][..],
+            &["forge", "theory", "-o", m, "--groove", "waltz"][..],
+            &["forge", "master", w, "-o", o, "--genre", "polka"][..],
         ] {
-            let parsed = Cli::try_parse_from(&bad_exec).expect("clap parse");
-            assert!(
-                run_cli(parsed).is_err(),
-                "{bad_exec:?} must error cleanly on unknown enum choice"
-            );
+            assert!(run_cli_args(bad_exec).is_err(), "{bad_exec:?} must error");
         }
     }
 
     #[test]
     fn cli_end_to_end_audit_theory_f0_daw_and_reaper_execute() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wav = dir.path().join("voc.wav");
-        let sr = 48_000_u32;
-        let samples: Vec<f64> = (0..sr)
-            .map(|i| 0.35 * (2.0 * std::f64::consts::PI * 220.0 * (i as f64) / f64::from(sr)).sin())
-            .collect();
-        AudioBuffer::from_channels(vec![samples.clone(), samples], sr)
-            .expect("buf")
-            .save_wav(&wav, 24)
-            .expect("save");
-
-        let audit_cli = Cli::try_parse_from(["forge", "audit", wav.to_str().unwrap(), "--json"])
-            .expect("audit parse");
-        run_cli(audit_cli).expect("audit e2e");
+        let wav = write_test_stereo_sine(dir.path(), "voc.wav", 48_000);
+        let w = wav.to_str().unwrap();
+        run_cli_args(&["forge", "audit", w, "--json"]).expect("audit e2e");
 
         let abc_in = dir.path().join("sheet.abc");
         std::fs::write(&abc_in, "X:1\nM:4/4\nL:1/4\nK:C\n\"C\"C E G c |\n").expect("abc");
-        let out_mid = dir.path().join("theory.mid");
-        let out_abc = dir.path().join("out.abc");
-        let theory_cli = Cli::try_parse_from([
+        let (out_mid, out_abc) = (dir.path().join("theory.mid"), dir.path().join("out.abc"));
+        run_cli_args(&[
             "forge",
             "theory",
             "--chords",
@@ -2696,45 +2742,32 @@ mod tests {
             "--output-abc",
             out_abc.to_str().unwrap(),
         ])
-        .expect("theory parse");
-        run_cli(theory_cli).expect("theory e2e");
-        assert!(out_mid.exists());
-        assert!(out_abc.exists());
+        .expect("theory e2e");
+        assert!(out_mid.exists() && out_abc.exists());
 
-        let f0_cli = Cli::try_parse_from([
-            "forge",
-            "f0-track",
-            wav.to_str().unwrap(),
-            "--backend",
-            "rust",
-            "--json",
-        ])
-        .expect("f0-track parse");
-        run_cli(f0_cli).expect("f0-track e2e");
-
+        run_cli_args(&["forge", "f0-track", w, "--backend", "rust", "--json"]).expect("f0 e2e");
         let proj_path = dir.path().join("session.forgeproj");
-        let proj = DawProject::new("CliE2E", 48_000, 120.0);
-        proj.save_to_file(&proj_path).expect("save proj");
-        let daw_cli = Cli::try_parse_from([
+        DawProject::new("CliE2E", 48_000, 120.0)
+            .save_to_file(&proj_path)
+            .expect("save proj");
+        run_cli_args(&[
             "forge",
             "daw",
             "inspect",
             proj_path.to_str().unwrap(),
             "--json",
         ])
-        .expect("daw inspect parse");
-        run_cli(daw_cli).expect("daw inspect e2e");
+        .expect("daw e2e");
 
         let jsfx_dir = dir.path().join("jsfx");
-        let reaper_cli = Cli::try_parse_from([
+        run_cli_args(&[
             "forge",
             "reaper",
             "--install-jsfx",
             "--jsfx-dir",
             jsfx_dir.to_str().unwrap(),
         ])
-        .expect("reaper parse");
-        run_cli(reaper_cli).expect("reaper install_jsfx e2e");
+        .expect("reaper e2e");
         assert!(jsfx_dir.join("Forge_Master_Limiter.jsfx").exists());
     }
 }

@@ -1,6 +1,7 @@
 //! `forge-dsp` — Studio DSP, Restoration, Spectral Suppression, Unmasking, Alignment & Mastering.
 
 pub mod adm_render;
+mod adm_vbap;
 pub mod beat_grid;
 pub mod delivery;
 pub mod drum_midi;

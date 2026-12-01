@@ -37,7 +37,11 @@ pub enum ForgeError {
 pub type Result<T> = std::result::Result<T, ForgeError>;
 
 mod adm_bwf;
+mod adm_chunks;
+mod adm_defs;
+mod adm_resolve;
 mod adm_xml;
+mod adm_xml_scan;
 mod wav_io;
 pub use adm_bwf::{
     AdmBwfInfo, AdmObjectBlock, AdmProgrammeKind, AdmSpeakerPosition, AdmTrackAssociation,

@@ -456,76 +456,44 @@ def prove_ms_high_mid_correlation_bounds() -> dict[str, str]:
     }
 
 
+def _weighted_7_1_4_energy(
+    front_c: tuple[z3.ArithRef, z3.ArithRef, z3.ArithRef],
+    lfe_val: z3.ArithRef,
+    side: tuple[z3.ArithRef, z3.ArithRef],
+    rest: tuple[z3.ArithRef, ...],
+) -> z3.ArithRef:
+    w_side = z3.RealVal("1.41")
+    return (
+        sum(front_c)
+        + z3.RealVal(0) * lfe_val
+        + w_side * (side[0] + side[1])
+        + sum(rest)
+    )
+
+
 def prove_bs1770_5_channel_weights_lfe_exclusion() -> dict[str, str]:
     """Proves BS.1770-5 Annex 3 7.1.4 weighting strictly excludes LFE and boosts only side surrounds."""
     s_lfe = z3.Solver()
-    (
-        e_fl,
-        e_fr,
-        e_c,
-        e_lfe,
-        e_lfe2,
-        e_lss,
-        e_rss,
-        e_lrs,
-        e_rrs,
-        e_ltf,
-        e_rtf,
-        e_ltr,
-        e_rtr,
-    ) = z3.Reals(
+    ch = z3.Reals(
         "e_fl e_fr e_c e_lfe e_lfe2 e_lss e_rss e_lrs e_rrs e_ltf e_rtf e_ltr e_rtr"
     )
-    for energy in (
-        e_fl,
-        e_fr,
-        e_c,
-        e_lfe,
-        e_lfe2,
-        e_lss,
-        e_rss,
-        e_lrs,
-        e_rrs,
-        e_ltf,
-        e_rtf,
-        e_ltr,
-        e_rtr,
-    ):
-        s_lfe.add(energy >= 0.0)
-
-    def weighted_7_1_4(lfe_val: z3.ArithRef) -> z3.ArithRef:
-        return (
-            1.0 * e_fl
-            + 1.0 * e_fr
-            + 1.0 * e_c
-            + 0.0 * lfe_val
-            + z3.RealVal("1.41") * e_lss
-            + z3.RealVal("1.41") * e_rss
-            + 1.0 * e_lrs
-            + 1.0 * e_rrs
-            + 1.0 * e_ltf
-            + 1.0 * e_rtf
-            + 1.0 * e_ltr
-            + 1.0 * e_rtr
-        )
-
-    e_sum1 = weighted_7_1_4(e_lfe)
-    e_sum2 = weighted_7_1_4(e_lfe2)
+    for energy in ch:
+        s_lfe.add(energy >= z3.RealVal(0))
+    front_c = (ch[0], ch[1], ch[2])
+    side = (ch[5], ch[6])
+    rest = tuple(ch[7:])
+    e_sum1 = _weighted_7_1_4_energy(front_c, ch[3], side, rest)
+    e_sum2 = _weighted_7_1_4_energy(front_c, ch[4], side, rest)
 
     e_tone = z3.Real("e_tone")
-    s_lfe.add(e_tone > 0.0)
-    e_front_only = 1.0 * e_tone
-    e_rear_only = 1.0 * e_tone
-    e_height_only = 1.0 * e_tone
+    s_lfe.add(e_tone > z3.RealVal(0))
+    e_front_only = e_tone
     e_side_surr_only = z3.RealVal("1.41") * e_tone
-
     s_lfe.add(
         z3.Or(
             e_sum1 != e_sum2,
-            e_sum1 < 0.0,
+            e_sum1 < z3.RealVal(0),
             e_side_surr_only <= e_front_only,
-            e_rear_only != e_front_only,
-            e_height_only != e_front_only,
             e_side_surr_only != z3.RealVal("1.41") * e_front_only,
         )
     )

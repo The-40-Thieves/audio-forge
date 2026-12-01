@@ -17,6 +17,8 @@ mod inspector;
 mod io_jobs;
 mod mixer;
 mod timeline;
+mod timeline_lanes;
+mod timeline_ruler;
 
 use eframe::egui;
 use forge_core::AudioBuffer;
@@ -416,13 +418,11 @@ impl ForgeDawApp {
         }
     }
 
-    pub(crate) fn start_stem_split_for_object(&mut self, obj_id: u64) {
-        if self.stem_split_rx.is_some() {
-            self.status_line = "Stem separation already running in background...".to_string();
-            return;
-        }
-        let Some((src_path, start_pos, src_offset, obj_len, time_stretch, obj_name)) = self
-            .project
+    fn find_object_split_params(
+        &self,
+        obj_id: u64,
+    ) -> Option<(PathBuf, u64, u64, u64, f32, String)> {
+        self.project
             .tracks
             .iter()
             .flat_map(|t| t.objects.iter())
@@ -437,6 +437,15 @@ impl ForgeDawApp {
                     o.name.clone(),
                 )
             })
+    }
+
+    pub(crate) fn start_stem_split_for_object(&mut self, obj_id: u64) {
+        if self.stem_split_rx.is_some() {
+            self.status_line = "Stem separation already running in background...".to_string();
+            return;
+        }
+        let Some((src_path, start_pos, src_offset, obj_len, time_stretch, obj_name)) =
+            self.find_object_split_params(obj_id)
         else {
             return;
         };
@@ -446,12 +455,10 @@ impl ForgeDawApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.stem_split_rx = Some(rx);
         self.status_line = format!("Splitting '{obj_name}' (6-Stem Studio RoFormer cascade)...");
-
         std::thread::spawn(move || {
             let mut cfg = forge_worker::SeparationConfig::from_env();
-            cfg.stems = 6;
-            cfg.quality = forge_worker::SeparationQuality::Studio;
-            cfg.dereverb = true;
+            (cfg.stems, cfg.quality, cfg.dereverb) =
+                (6, forge_worker::SeparationQuality::Studio, true);
             let res = stage_selected_object_wav(
                 &src_path,
                 &out_dir,

@@ -140,15 +140,15 @@ impl ForgeMcpServer {
 
     async fn notify_tool_progress(
         context: &RequestContext<RoleServer>,
-        token: Option<&rmcp::model::ProgressToken>,
+        progress_id: Option<&rmcp::model::ProgressToken>,
         progress: f64,
         message: String,
     ) {
-        if let Some(tok) = token {
+        if let Some(pid) = progress_id {
             let _ = context
                 .peer
                 .notify_progress(
-                    ProgressNotificationParam::new(tok.clone(), progress)
+                    ProgressNotificationParam::new(pid.clone(), progress)
                         .with_total(1.0)
                         .with_message(message),
                 )
@@ -499,6 +499,40 @@ fn preflight_http_request<B>(
     None
 }
 
+async fn handle_http_request<S, B>(
+    req: hyper::Request<hyper::body::Incoming>,
+    svc: S,
+    auth_header: Option<Arc<str>>,
+    enforce_loopback_origin: bool,
+    oauth_issuer: Option<Arc<str>>,
+) -> Result<hyper::Response<AuthBody<B>>, std::convert::Infallible>
+where
+    S: hyper::service::Service<
+            hyper::Request<hyper::body::Incoming>,
+            Response = hyper::Response<B>,
+            Error = std::convert::Infallible,
+        >,
+{
+    if req.method() == hyper::Method::GET
+        && req.uri().path() == "/.well-known/oauth-protected-resource"
+        && let Some(issuer) = oauth_issuer.as_deref()
+    {
+        return Ok(oauth_protected_resource_response(req.headers(), issuer));
+    }
+    if let Some(denied) = preflight_http_request(
+        req.headers(),
+        auth_header.as_deref(),
+        enforce_loopback_origin,
+        oauth_issuer.as_deref(),
+    ) {
+        return Ok(denied);
+    }
+    let resp = hyper::service::Service::call(&svc, req)
+        .await
+        .expect("TowerToHyperService error is Infallible");
+    Ok(resp.map(AuthBody::Upstream))
+}
+
 async fn serve_http_connection(
     stream: TcpStream,
     svc: TowerToHyperService<StreamableHttpService<ForgeMcpServer, LocalSessionManager>>,
@@ -509,35 +543,15 @@ async fn serve_http_connection(
     _permit: OwnedSemaphorePermit,
 ) {
     let io = TokioIo::new(stream);
-    let hyper_svc =
-        hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let svc = svc.clone();
-            let auth_header = auth_header.clone();
-            let oauth_issuer = oauth_issuer.clone();
-            async move {
-                if req.method() == hyper::Method::GET
-                    && req.uri().path() == "/.well-known/oauth-protected-resource"
-                    && let Some(issuer) = oauth_issuer.as_deref()
-                {
-                    return Ok::<_, std::convert::Infallible>(oauth_protected_resource_response(
-                        req.headers(),
-                        issuer,
-                    ));
-                }
-                if let Some(denied) = preflight_http_request(
-                    req.headers(),
-                    auth_header.as_deref(),
-                    enforce_loopback_origin,
-                    oauth_issuer.as_deref(),
-                ) {
-                    return Ok::<_, std::convert::Infallible>(denied);
-                }
-                let resp = hyper::service::Service::call(&svc, req)
-                    .await
-                    .expect("TowerToHyperService error is Infallible");
-                Ok::<_, std::convert::Infallible>(resp.map(AuthBody::Upstream))
-            }
-        });
+    let hyper_svc = hyper::service::service_fn(move |req| {
+        handle_http_request(
+            req,
+            svc.clone(),
+            auth_header.clone(),
+            enforce_loopback_origin,
+            oauth_issuer.clone(),
+        )
+    });
     let mut builder = AutoServerBuilder::new(TokioExecutor::new());
     builder
         .http1()
@@ -1846,10 +1860,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn oauth_protected_resource_metadata_endpoint_serves_rfc9728_json() {
+    async fn send_raw_http_request(local_addr: std::net::SocketAddr, req: &str) -> String {
         use tokio::io::AsyncReadExt;
 
+        let mut stream = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn oauth_protected_resource_metadata_endpoint_serves_rfc9728_json() {
         let (_root, sb) = setup_mix_sandbox(0.05, 48_000);
         let server = ForgeMcpServer::new(Arc::new(sb));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1868,16 +1891,10 @@ mod tests {
             .await;
         });
 
-        let mut stream = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-        let req = format!(
+        let get_req = format!(
             "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: {local_addr}\r\nConnection: close\r\n\r\n"
         );
-        stream.write_all(req.as_bytes()).await.unwrap();
-        stream.flush().await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        let raw = String::from_utf8_lossy(&buf);
-
+        let raw = send_raw_http_request(local_addr, &get_req).await;
         assert!(raw.starts_with("HTTP/1.1 200 "), "got: {raw}");
         let body_str = raw.split("\r\n\r\n").nth(1).expect("HTTP body");
         let meta: Value = serde_json::from_str(body_str).expect("RFC 9728 JSON");
@@ -1888,27 +1905,15 @@ mod tests {
         assert!(
             meta["resource"]
                 .as_str()
-                .is_some_and(|r| r.contains(&local_addr.to_string())),
-            "missing resource URL in {meta}"
+                .is_some_and(|r| r.contains(&local_addr.to_string()))
         );
 
-        let mut unauth_stream = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-        let unauth_req = format!(
+        let post_req = format!(
             "POST / HTTP/1.1\r\nHost: {local_addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         );
-        unauth_stream
-            .write_all(unauth_req.as_bytes())
-            .await
-            .unwrap();
-        unauth_stream.flush().await.unwrap();
-        let mut unauth_buf = Vec::new();
-        unauth_stream.read_to_end(&mut unauth_buf).await.unwrap();
-        let unauth_raw = String::from_utf8_lossy(&unauth_buf);
+        let unauth_raw = send_raw_http_request(local_addr, &post_req).await;
         assert!(unauth_raw.starts_with("HTTP/1.1 401 "), "got: {unauth_raw}");
-        assert!(
-            unauth_raw.contains("resource_metadata=\"http://"),
-            "expected RFC 9728 WWW-Authenticate header in: {unauth_raw}"
-        );
+        assert!(unauth_raw.contains("resource_metadata=\"http://"));
 
         ct.cancel();
         let _ = handle.await;

@@ -235,6 +235,90 @@ impl ForgeDawApp {
         Ok(())
     }
 
+    fn apply_imported_audio(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        buf: AudioBuffer,
+        target_track: usize,
+        start_samples: u64,
+    ) {
+        let prev = self.project.clone();
+        if self.project.tracks.is_empty() {
+            self.project.add_track("01 Audio Track");
+        }
+        let tr_idx = target_track.min(self.project.tracks.len().saturating_sub(1));
+        let len = buf.num_frames() as u64;
+        self.cache.insert_memory_clip(path.clone(), buf);
+        let id = self.project.alloc_id();
+        let mut obj = AudioObject::new(id, name, path.clone(), len);
+        obj.timeline_start_samples = start_samples;
+        self.project.tracks[tr_idx].objects.push(obj);
+        self.selected_object_id = Some(id);
+        self.commit_project_change(prev);
+        self.status_line = format!(
+            "Imported '{}' ({} Hz) onto track {}",
+            path.display(),
+            self.project.sample_rate,
+            tr_idx + 1
+        );
+    }
+
+    fn apply_loaded_project(
+        &mut self,
+        path: PathBuf,
+        project: DawProject,
+        clips: Vec<(PathBuf, AudioBuffer)>,
+        missing_clips: Vec<PathBuf>,
+    ) {
+        let prev = self.project.clone();
+        self.project = project;
+        for (clip_path, buf) in clips {
+            self.cache.insert_memory_clip(clip_path, buf);
+        }
+        self.commit_project_change(prev);
+        self.status_line = if missing_clips.is_empty() {
+            format!("Loaded '{}'", path.display())
+        } else {
+            format!(
+                "Loaded '{}' — {}",
+                path.display(),
+                format_missing_clip_warning(&missing_clips)
+            )
+        };
+    }
+
+    fn apply_saved_recording(
+        &mut self,
+        path: PathBuf,
+        buf: AudioBuffer,
+        track_idx: usize,
+        start_samples: u64,
+        obj_id: u64,
+    ) {
+        let prev = self.project.clone();
+        if self.project.tracks.is_empty() {
+            self.project.tracks.push(Track::new(
+                obj_id.saturating_add(1),
+                "Recorded Track",
+                [56, 189, 248],
+            ));
+        }
+        let tr_idx = track_idx.min(self.project.tracks.len().saturating_sub(1));
+        let len = buf.num_frames() as u64;
+        self.cache.insert_memory_clip(path.clone(), buf);
+        let mut obj = AudioObject::new(obj_id, format!("Take {obj_id}"), path, len);
+        obj.timeline_start_samples = start_samples;
+        self.project.tracks[tr_idx].objects.push(obj);
+        self.selected_object_id = Some(obj_id);
+        self.commit_project_change(prev);
+        self.status_line = format!(
+            "Recorded {:.2}s onto track {}",
+            (len as f64) / f64::from(self.project.sample_rate.max(1)),
+            tr_idx + 1
+        );
+    }
+
     fn apply_io_outcome(&mut self, outcome: IoJobOutcome) {
         match outcome {
             IoJobOutcome::ImportedAudio {
@@ -244,25 +328,7 @@ impl ForgeDawApp {
                 target_track,
                 start_samples,
             } => {
-                let prev = self.project.clone();
-                if self.project.tracks.is_empty() {
-                    self.project.add_track("01 Audio Track");
-                }
-                let tr_idx = target_track.min(self.project.tracks.len().saturating_sub(1));
-                let len = buf.num_frames() as u64;
-                self.cache.insert_memory_clip(path.clone(), buf);
-                let id = self.project.alloc_id();
-                let mut obj = AudioObject::new(id, name, path.clone(), len);
-                obj.timeline_start_samples = start_samples;
-                self.project.tracks[tr_idx].objects.push(obj);
-                self.selected_object_id = Some(id);
-                self.commit_project_change(prev);
-                self.status_line = format!(
-                    "Imported '{}' ({} Hz) onto track {}",
-                    path.display(),
-                    self.project.sample_rate,
-                    tr_idx + 1
-                );
+                self.apply_imported_audio(path, name, buf, target_track, start_samples);
             }
             IoJobOutcome::LoadedProject {
                 path,
@@ -270,21 +336,7 @@ impl ForgeDawApp {
                 clips,
                 missing_clips,
             } => {
-                let prev = self.project.clone();
-                self.project = project;
-                for (clip_path, buf) in clips {
-                    self.cache.insert_memory_clip(clip_path, buf);
-                }
-                self.commit_project_change(prev);
-                self.status_line = if missing_clips.is_empty() {
-                    format!("Loaded '{}'", path.display())
-                } else {
-                    format!(
-                        "Loaded '{}' — {}",
-                        path.display(),
-                        format_missing_clip_warning(&missing_clips)
-                    )
-                };
+                self.apply_loaded_project(path, project, clips, missing_clips);
             }
             IoJobOutcome::SavedProject { path } => {
                 self.status_line = format!("Saved '{}'", path.display());
@@ -311,27 +363,7 @@ impl ForgeDawApp {
                 start_samples,
                 obj_id,
             } => {
-                let prev = self.project.clone();
-                if self.project.tracks.is_empty() {
-                    self.project.tracks.push(Track::new(
-                        obj_id.saturating_add(1),
-                        "Recorded Track",
-                        [56, 189, 248],
-                    ));
-                }
-                let tr_idx = track_idx.min(self.project.tracks.len().saturating_sub(1));
-                let len = buf.num_frames() as u64;
-                self.cache.insert_memory_clip(path.clone(), buf);
-                let mut obj = AudioObject::new(obj_id, format!("Take {obj_id}"), path, len);
-                obj.timeline_start_samples = start_samples;
-                self.project.tracks[tr_idx].objects.push(obj);
-                self.selected_object_id = Some(obj_id);
-                self.commit_project_change(prev);
-                self.status_line = format!(
-                    "Recorded {:.2}s onto track {}",
-                    (len as f64) / f64::from(self.project.sample_rate.max(1)),
-                    tr_idx + 1
-                );
+                self.apply_saved_recording(path, buf, track_idx, start_samples, obj_id);
             }
         }
     }

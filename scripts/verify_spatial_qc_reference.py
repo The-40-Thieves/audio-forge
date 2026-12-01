@@ -14,7 +14,7 @@ import os
 import re
 import shutil
 import struct
-import subprocess
+import subprocess  # nosec B404
 import tempfile
 import wave
 from pathlib import Path
@@ -147,7 +147,14 @@ def _ffmpeg_ebur128(wav_path: Path) -> tuple[float, float]:
             "null",
             "-",
         ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+    res = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+        cmd,
+        capture_output=True,
+        text=True,
+        check=True,
+        shell=False,
+        timeout=60,
+    )
     stderr = res.stderr
     m_i = re.findall(r"\bI:\s+(-?\d+(?:\.\d+)?)\s+LUFS", stderr)
     m_p = re.findall(r"\bPeak:\s+(-?\d+(?:\.\d+)?)\s+dBFS", stderr)
@@ -162,10 +169,11 @@ def _forge_cli_bin() -> Path:
         cargo_bin = shutil.which("cargo")
         if not cargo_bin:
             raise RuntimeError("cargo not found on PATH")
-        subprocess.run(
+        subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
             [cargo_bin, "build", "-p", "forge-cli", "--locked"],
             cwd=REPO_ROOT,
             check=True,
+            shell=False,
             timeout=300,
         )
     return exe
@@ -173,26 +181,21 @@ def _forge_cli_bin() -> Path:
 
 def _run_forge_qc(wav_path: Path) -> dict[str, object]:
     exe = _forge_cli_bin()
-    res = subprocess.run(
+    res = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         [str(exe), "spatial-qc", str(wav_path), "--layout", "5.1", "--json"],
         capture_output=True,
         text=True,
         check=True,
+        shell=False,
         timeout=60,
     )
     return dict(json.loads(res.stdout))
 
 
-def _make_fixtures(root: Path) -> list[tuple[str, Path, Path]]:
-    half = FRAMES // 2
-    s_l = _sine(1000.0, 0.03)
-    s_r = _sine(1000.0, 0.03)
-    s_c = _sine(1000.0, 0.025)
-    s_lfe = _sine(80.0, 0.4)
-    s_ls = _sine(1000.0, 0.03)
-    s_rs = _sine(1000.0, 0.03)
-
-    # 1. Permuted 5.1 bed-only: [C, LFE, Ls, Rs, L, R]
+def _make_bed_fixture(
+    root: Path, bed_channels: list[list[float]]
+) -> tuple[str, Path, Path]:
+    s_l, s_r, s_c, s_lfe, s_ls, s_rs = bed_channels
     bed_adm = root / "bed_permuted.wav"
     bed_ref = root / "bed_ref_5_1.wav"
     bed_chna = _chna_bytes(
@@ -227,13 +230,22 @@ def _make_fixtures(root: Path) -> list[tuple[str, Path, Path]]:
         [s_c, s_lfe, s_ls, s_rs, s_l, s_r],
         [(b"bext", bytes(602)), (b"chna", bed_chna), (b"axml", bed_axml)],
     )
-    _write_24bit_wav(bed_ref, [s_l, s_r, s_c, s_lfe, s_ls, s_rs], [])
+    _write_24bit_wav(bed_ref, bed_channels, [])
+    with wave.open(str(bed_ref), "rb") as w:
+        if w.getnchannels() != 6:
+            raise RuntimeError(
+                f"Expected 6 channels in reference WAV, got {w.getnchannels()}"
+            )
+    return ("bed_permuted", bed_adm, bed_ref)
 
-    # 2. Object-only: center (0 deg, gain 1.0) first 1s -> left-surround (+110 deg, +3 dB) second 1s
+
+def _make_object_fixture(
+    root: Path,
+) -> tuple[tuple[str, Path, Path], list[float], list[list[float]]]:
+    half = FRAMES // 2
     obj_src = _sine(1000.0, 0.04)
     obj_gain_2 = 10.0 ** (3.0 / 20.0)
-    g0 = _vbap_2d_5_1(0.0)
-    g1 = _vbap_2d_5_1(110.0)
+    g0, g1 = _vbap_2d_5_1(0.0), _vbap_2d_5_1(110.0)
     obj_ref_chs = [[0.0] * FRAMES for _ in range(6)]
     for i in range(FRAMES):
         gains = g0 if i < half else [v * obj_gain_2 for v in g1]
@@ -263,68 +275,76 @@ def _make_fixtures(root: Path) -> list[tuple[str, Path, Path]]:
         [(b"bext", bytes(602)), (b"chna", obj_chna), (b"axml", obj_axml)],
     )
     _write_24bit_wav(obj_ref, obj_ref_chs, [])
+    return (("object_motion", obj_adm, obj_ref), obj_src, obj_ref_chs)
 
-    # 3. Mixed 5.1 bed + moving object (channel 7)
-    mix_adm = root / "mixed_5_1_plus_obj.wav"
-    mix_ref = root / "mixed_ref_5_1.wav"
-    mix_ref_chs = [
-        [s + o for s, o in zip(bed_c, obj_c, strict=True)]
-        for bed_c, obj_c in zip(
-            [s_l, s_r, s_c, s_lfe, s_ls, s_rs], obj_ref_chs, strict=True
-        )
-    ]
-    mix_chna = _chna_bytes(
-        [
-            (1, "ATU_00000001", "AT_00010001_01", "AP_00010002"),
-            (2, "ATU_00000002", "AT_00010002_01", "AP_00010002"),
-            (3, "ATU_00000003", "AT_00010003_01", "AP_00010002"),
-            (4, "ATU_00000004", "AT_00010004_01", "AP_00010002"),
-            (5, "ATU_00000005", "AT_00010005_01", "AP_00010002"),
-            (6, "ATU_00000006", "AT_00010006_01", "AP_00010002"),
-            (7, "ATU_00000010", "AT_00031001_01", "AP_00031001"),
-        ]
+
+def _mixed_axml_bytes() -> bytes:
+    uid_defs = b"".join(
+        f'<audioTrackUID UID="ATU_0000000{i}"><audioTrackFormatIDRef>AT_0001000{i}_01</audioTrackFormatIDRef></audioTrackUID>'.encode()
+        for i in range(1, 7)
     )
-    mix_axml = (
+    bed_refs = b"".join(
+        f"<audioTrackUIDRef>ATU_0000000{i}</audioTrackUIDRef>".encode()
+        for i in range(1, 7)
+    )
+    return (
         b"<ebuCoreMain><audioFormatExtended>"
         b'<audioProgramme audioProgrammeID="APR_1"><audioContentIDRef>ACO_1</audioContentIDRef></audioProgramme>'
         b'<audioContent audioContentID="ACO_1"><audioObjectIDRef>AO_BED</audioObjectIDRef><audioObjectIDRef>AO_OBJ</audioObjectIDRef></audioContent>'
-        b'<audioObject audioObjectID="AO_BED">'
-        b"<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef>"
-        b"<audioTrackUIDRef>ATU_00000003</audioTrackUIDRef><audioTrackUIDRef>ATU_00000004</audioTrackUIDRef>"
-        b"<audioTrackUIDRef>ATU_00000005</audioTrackUIDRef><audioTrackUIDRef>ATU_00000006</audioTrackUIDRef>"
-        b"</audioObject>"
+        b'<audioObject audioObjectID="AO_BED">' + bed_refs + b"</audioObject>"
         b'<audioObject audioObjectID="AO_OBJ"><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000010</audioTrackUIDRef></audioObject>'
         b'<audioPackFormat audioPackFormatID="AP_00031001" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat>'
         b'<audioChannelFormat audioChannelFormatID="AC_00031001" typeDefinition="Objects">'
         b'<audioBlockFormat rtime="00:00:00.00000" duration="00:00:01.00000"><position coordinate="azimuth">0.0</position><position coordinate="elevation">0.0</position><gain gainUnit="linear">1.0</gain></audioBlockFormat>'
         b'<audioBlockFormat rtime="00:00:01.00000" duration="00:00:01.00000"><position coordinate="azimuth">110.0</position><position coordinate="elevation">0.0</position><gain gainUnit="dB">3.0</gain></audioBlockFormat>'
         b"</audioChannelFormat>"
-        b'<audioTrackUID UID="ATU_00000001"><audioTrackFormatIDRef>AT_00010001_01</audioTrackFormatIDRef></audioTrackUID>'
-        b'<audioTrackUID UID="ATU_00000002"><audioTrackFormatIDRef>AT_00010002_01</audioTrackFormatIDRef></audioTrackUID>'
-        b'<audioTrackUID UID="ATU_00000003"><audioTrackFormatIDRef>AT_00010003_01</audioTrackFormatIDRef></audioTrackUID>'
-        b'<audioTrackUID UID="ATU_00000004"><audioTrackFormatIDRef>AT_00010004_01</audioTrackFormatIDRef></audioTrackUID>'
-        b'<audioTrackUID UID="ATU_00000005"><audioTrackFormatIDRef>AT_00010005_01</audioTrackFormatIDRef></audioTrackUID>'
-        b'<audioTrackUID UID="ATU_00000006"><audioTrackFormatIDRef>AT_00010006_01</audioTrackFormatIDRef></audioTrackUID>'
-        b'<audioTrackUID UID="ATU_00000010"><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef></audioTrackUID>'
+        + uid_defs
+        + b'<audioTrackUID UID="ATU_00000010"><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef></audioTrackUID>'
         b"</audioFormatExtended></ebuCoreMain>"
+    )
+
+
+def _make_mixed_fixture(
+    root: Path,
+    bed_channels: list[list[float]],
+    obj_src: list[float],
+    obj_ref_chs: list[list[float]],
+) -> tuple[str, Path, Path]:
+    mix_adm = root / "mixed_5_1_plus_obj.wav"
+    mix_ref = root / "mixed_ref_5_1.wav"
+    mix_ref_chs = [
+        [s + o for s, o in zip(bed_c, obj_c, strict=True)]
+        for bed_c, obj_c in zip(bed_channels, obj_ref_chs, strict=True)
+    ]
+    mix_chna = _chna_bytes(
+        [
+            (i, f"ATU_0000000{i}", f"AT_0001000{i}_01", "AP_00010002")
+            for i in range(1, 7)
+        ]
+        + [(7, "ATU_00000010", "AT_00031001_01", "AP_00031001")]
     )
     _write_24bit_wav(
         mix_adm,
-        [s_l, s_r, s_c, s_lfe, s_ls, s_rs, obj_src],
-        [(b"bext", bytes(602)), (b"chna", mix_chna), (b"axml", mix_axml)],
+        [*bed_channels, obj_src],
+        [(b"bext", bytes(602)), (b"chna", mix_chna), (b"axml", _mixed_axml_bytes())],
     )
     _write_24bit_wav(mix_ref, mix_ref_chs, [])
-    with wave.open(str(bed_ref), "rb") as w:
-        if w.getnchannels() != 6:
-            raise RuntimeError(
-                f"Expected 6 channels in reference WAV, got {w.getnchannels()}"
-            )
+    return ("mixed_bed_obj", mix_adm, mix_ref)
 
-    return [
-        ("bed_permuted", bed_adm, bed_ref),
-        ("object_motion", obj_adm, obj_ref),
-        ("mixed_bed_obj", mix_adm, mix_ref),
+
+def _make_fixtures(root: Path) -> list[tuple[str, Path, Path]]:
+    bed_channels = [
+        _sine(1000.0, 0.03),
+        _sine(1000.0, 0.03),
+        _sine(1000.0, 0.025),
+        _sine(80.0, 0.4),
+        _sine(1000.0, 0.03),
+        _sine(1000.0, 0.03),
     ]
+    bed_fx = _make_bed_fixture(root, bed_channels)
+    obj_fx, obj_src, obj_ref_chs = _make_object_fixture(root)
+    mix_fx = _make_mixed_fixture(root, bed_channels, obj_src, obj_ref_chs)
+    return [bed_fx, obj_fx, mix_fx]
 
 
 def main() -> int:

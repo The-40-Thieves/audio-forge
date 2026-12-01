@@ -277,6 +277,7 @@ pub struct ObjectOrientedEngine {
     loop_enabled: bool,
     loop_start: u64,
     loop_end: u64,
+    loop_fade_len: usize,
     loop_fade_remaining: usize,
     master_gain_lin: f32,
     master_gain_smooth: ParamSmoother,
@@ -449,39 +450,51 @@ fn align_track_insert_sidechains(tracks: &mut [TrackRuntime], track_ids: &[u64])
     max_track_latency
 }
 
+fn compile_track_objects(
+    track: &crate::project::Track,
+    cache: &ClipCache,
+    sr: f64,
+    tr_idx: usize,
+    track_ids: &[u64],
+) -> (Vec<ObjectRuntime>, usize) {
+    let mut obj_runtimes = Vec::with_capacity(track.objects.len());
+    let mut max_obj_latency = 0_usize;
+    for obj in &track.objects {
+        let (fx, fx_latency) = compile_fx_chain(&obj.fx_chain, sr, Some(tr_idx), track_ids);
+        max_obj_latency = max_obj_latency.max(fx_latency);
+        let fx_len = fx.len();
+        let (ogl, ogr) = object_target_gains(obj);
+        obj_runtimes.push(ObjectRuntime {
+            config: obj.clone(),
+            clip: cache.get_clip(&obj.source_path),
+            eq: ObjectEqRuntime::new(sr, obj.eq),
+            fx,
+            fx_audio_pdc: (0..fx_len).map(|_| PdcDelayLine::new(0)).collect(),
+            fx_sc_pdc: (0..fx_len).map(|_| PdcDelayLine::new(0)).collect(),
+            pdc: PdcDelayLine::new(0),
+            fx_latency,
+            gain_l_smooth: ParamSmoother::new(ogl, sr, 5.0),
+            gain_r_smooth: ParamSmoother::new(ogr, sr, 5.0),
+        });
+    }
+    (obj_runtimes, max_obj_latency)
+}
+
 fn compile_tracks(
     project: &DawProject,
     cache: &ClipCache,
     sr: f64,
     track_ids: &[u64],
 ) -> (Vec<TrackRuntime>, usize) {
+    let any_solo = project.tracks.iter().any(|t| t.solo);
     let mut tracks = Vec::with_capacity(project.tracks.len());
     let mut raw_obj_latencies = Vec::with_capacity(project.tracks.len());
     for (tr_idx, track) in project.tracks.iter().enumerate() {
-        let mut obj_runtimes = Vec::with_capacity(track.objects.len());
-        let mut max_obj_latency = 0_usize;
-        for obj in &track.objects {
-            let (fx, fx_latency) = compile_fx_chain(&obj.fx_chain, sr, Some(tr_idx), track_ids);
-            max_obj_latency = max_obj_latency.max(fx_latency);
-            let fx_len = fx.len();
-            let (ogl, ogr) = object_target_gains(obj);
-            obj_runtimes.push(ObjectRuntime {
-                config: obj.clone(),
-                clip: cache.get_clip(&obj.source_path),
-                eq: ObjectEqRuntime::new(sr, obj.eq),
-                fx,
-                fx_audio_pdc: (0..fx_len).map(|_| PdcDelayLine::new(0)).collect(),
-                fx_sc_pdc: (0..fx_len).map(|_| PdcDelayLine::new(0)).collect(),
-                pdc: PdcDelayLine::new(0),
-                fx_latency,
-                gain_l_smooth: ParamSmoother::new(ogl, sr, 5.0),
-                gain_r_smooth: ParamSmoother::new(ogr, sr, 5.0),
-            });
-        }
+        let (obj_runtimes, max_obj_latency) =
+            compile_track_objects(track, cache, sr, tr_idx, track_ids);
         raw_obj_latencies.push(max_obj_latency);
         let (inserts, _) = compile_fx_chain(&track.inserts, sr, Some(tr_idx), track_ids);
         let ins_len = inserts.len();
-        let any_solo = project.tracks.iter().any(|t| t.solo);
         let audible = if any_solo { track.solo } else { !track.mute };
         let (tgl, tgr) = track_target_gains(track, 0, audible);
         tracks.push(TrackRuntime {
@@ -546,6 +559,7 @@ impl ObjectOrientedEngine {
             loop_enabled: project.loop_enabled,
             loop_start: project.loop_start_samples,
             loop_end: project.loop_end_samples,
+            loop_fade_len: LOOP_FADE_SAMPLES,
             loop_fade_remaining: 0,
             master_gain_lin,
             master_gain_smooth: ParamSmoother::new(f64::from(master_gain_lin), sr, 5.0),
@@ -1009,6 +1023,26 @@ impl ObjectOrientedEngine {
     }
 
     #[inline]
+    fn process_object_chain_and_pdc(
+        obj: &mut ObjectRuntime,
+        sample: (f32, f32),
+        tr_idx: usize,
+        track_ids: &[u64],
+        track_prev_l: &[f32],
+        track_prev_r: &[f32],
+    ) -> (f32, f32) {
+        let (mut ol, mut or_) = obj.eq.process(sample.0, sample.1);
+        for (k, (proc_fx, cfg)) in obj.fx.iter_mut().zip(&obj.config.fx_chain).enumerate() {
+            (ol, or_) = obj.fx_audio_pdc[k].process(ol, or_);
+            let sc =
+                resolve_sidechain_sample(track_ids, Some(tr_idx), track_prev_l, track_prev_r, cfg)
+                    .map(|(sl, sr_)| obj.fx_sc_pdc[k].process(sl, sr_));
+            (ol, or_) = proc_fx.process_stereo_with_sidechain(cfg, ol, or_, sc);
+        }
+        obj.pdc.process(ol, or_)
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn render_object_sample(
         obj: &mut ObjectRuntime,
@@ -1027,8 +1061,7 @@ impl ObjectOrientedEngine {
         }
         let start = obj.config.timeline_start_samples;
         let end = obj.config.timeline_end_samples();
-        let tail_pad = Self::object_tail_pad(obj, sr);
-        if pos < start || pos >= end.saturating_add(tail_pad) {
+        if pos < start || pos >= end.saturating_add(Self::object_tail_pad(obj, sr)) {
             return (0.0, 0.0);
         }
         let (tgt_l, tgt_r) = object_target_gains(&obj.config);
@@ -1036,9 +1069,7 @@ impl ObjectOrientedEngine {
         obj.gain_r_smooth.set_target(tgt_r);
         let gl_sm = obj.gain_l_smooth.next_val() as f32;
         let gr_sm = obj.gain_r_smooth.next_val() as f32;
-
-        let (mut ol, mut or_) = if pos >= start
-            && pos < end
+        let raw = if pos < end
             && let Some(ref clip) = obj.clip
         {
             let local = pos - start;
@@ -1053,16 +1084,7 @@ impl ObjectOrientedEngine {
         } else {
             (0.0, 0.0)
         };
-
-        (ol, or_) = obj.eq.process(ol, or_);
-        for (k, (proc_fx, cfg)) in obj.fx.iter_mut().zip(&obj.config.fx_chain).enumerate() {
-            (ol, or_) = obj.fx_audio_pdc[k].process(ol, or_);
-            let sc =
-                resolve_sidechain_sample(track_ids, Some(tr_idx), track_prev_l, track_prev_r, cfg)
-                    .map(|(sl, sr_)| obj.fx_sc_pdc[k].process(sl, sr_));
-            (ol, or_) = proc_fx.process_stereo_with_sidechain(cfg, ol, or_, sc);
-        }
-        obj.pdc.process(ol, or_)
+        Self::process_object_chain_and_pdc(obj, raw, tr_idx, track_ids, track_prev_l, track_prev_r)
     }
 
     #[inline]
@@ -1110,6 +1132,43 @@ impl ObjectOrientedEngine {
     }
 
     #[inline]
+    fn process_track_post_single(
+        tr: &mut TrackRuntime,
+        tr_idx: usize,
+        pos: u64,
+        audible: bool,
+        track_ids: &[u64],
+        track_pre: (&[f32], &[f32]),
+        track_post_pdc: (&mut [f32], &mut [f32]),
+        aux_buses: &mut [AuxBusRuntime],
+    ) -> (f32, f32) {
+        let mut tr_l = track_pre.0[tr_idx];
+        let mut tr_r = track_pre.1[tr_idx];
+        for (k, (proc_fx, cfg)) in tr.inserts.iter_mut().zip(&tr.config.inserts).enumerate() {
+            (tr_l, tr_r) = tr.insert_audio_pdc[k].process(tr_l, tr_r);
+            let sc =
+                resolve_sidechain_sample(track_ids, Some(tr_idx), track_pre.0, track_pre.1, cfg)
+                    .map(|(sl, sr_)| tr.insert_sc_pdc[k].process(sl, sr_));
+            (tr_l, tr_r) = proc_fx.process_stereo_with_sidechain(cfg, tr_l, tr_r, sc);
+        }
+        (tr_l, tr_r) = tr.pdc.process(tr_l, tr_r);
+        let (pre_l, pre_r) = (tr_l, tr_r);
+        track_post_pdc.0[tr_idx] = pre_l;
+        track_post_pdc.1[tr_idx] = pre_r;
+        let (tpl, tpr) = track_target_gains(&tr.config, pos, audible);
+        tr.gain_l_smooth.set_target(tpl);
+        tr.gain_r_smooth.set_target(tpr);
+        tr_l *= tr.gain_l_smooth.next_val() as f32;
+        tr_r *= tr.gain_r_smooth.next_val() as f32;
+        Self::accumulate_track_sends(&tr.config.sends, aux_buses, (pre_l, pre_r), (tr_l, tr_r));
+        let pk_db = 20.0 * tr_l.abs().max(tr_r.abs()).max(1e-5).log10();
+        if pk_db > tr.peak_db {
+            tr.peak_db = pk_db;
+        }
+        (tr_l, tr_r)
+    }
+
+    #[inline]
     fn render_tracks_post_stage(&mut self, pos: u64, any_solo: bool) -> (f32, f32) {
         let (mut mix_l, mut mix_r) = (0.0_f32, 0.0_f32);
         for (tr_idx, tr) in self.tracks.iter_mut().enumerate() {
@@ -1126,41 +1185,16 @@ impl ObjectOrientedEngine {
                 self.track_post_pdc_r[tr_idx] = 0.0;
                 continue;
             }
-            let mut tr_l = self.track_pre_l[tr_idx];
-            let mut tr_r = self.track_pre_r[tr_idx];
-            for (k, (proc_fx, cfg)) in tr.inserts.iter_mut().zip(&tr.config.inserts).enumerate() {
-                (tr_l, tr_r) = tr.insert_audio_pdc[k].process(tr_l, tr_r);
-                let sc = resolve_sidechain_sample(
-                    &self.track_ids,
-                    Some(tr_idx),
-                    &self.track_pre_l,
-                    &self.track_pre_r,
-                    cfg,
-                )
-                .map(|(sl, sr_)| tr.insert_sc_pdc[k].process(sl, sr_));
-                (tr_l, tr_r) = proc_fx.process_stereo_with_sidechain(cfg, tr_l, tr_r, sc);
-            }
-            (tr_l, tr_r) = tr.pdc.process(tr_l, tr_r);
-            let (pre_l, pre_r) = (tr_l, tr_r);
-            self.track_post_pdc_l[tr_idx] = pre_l;
-            self.track_post_pdc_r[tr_idx] = pre_r;
-
-            let (tpl, tpr) = track_target_gains(&tr.config, pos, audible);
-            tr.gain_l_smooth.set_target(tpl);
-            tr.gain_r_smooth.set_target(tpr);
-            tr_l *= tr.gain_l_smooth.next_val() as f32;
-            tr_r *= tr.gain_r_smooth.next_val() as f32;
-
-            Self::accumulate_track_sends(
-                &tr.config.sends,
+            let (tr_l, tr_r) = Self::process_track_post_single(
+                tr,
+                tr_idx,
+                pos,
+                audible,
+                &self.track_ids,
+                (&self.track_pre_l, &self.track_pre_r),
+                (&mut self.track_post_pdc_l, &mut self.track_post_pdc_r),
                 &mut self.aux_buses,
-                (pre_l, pre_r),
-                (tr_l, tr_r),
             );
-            let pk_db = 20.0 * tr_l.abs().max(tr_r.abs()).max(1e-5).log10();
-            if pk_db > tr.peak_db {
-                tr.peak_db = pk_db;
-            }
             mix_l += tr_l;
             mix_r += tr_r;
         }
@@ -1195,8 +1229,16 @@ impl ObjectOrientedEngine {
     }
 
     #[inline]
-    fn render_aux_and_master_sample(&mut self, mix_l: f32, mix_r: f32) -> (f32, f32) {
-        let (mut out_l, mut out_r) = self.main_bus_pdc.process(mix_l, mix_r);
+    fn effective_loop_fade_len(&self) -> usize {
+        if !self.loop_enabled || self.loop_end <= self.loop_start {
+            return 0;
+        }
+        let half_loop = ((self.loop_end - self.loop_start) / 2) as usize;
+        LOOP_FADE_SAMPLES.min(half_loop)
+    }
+
+    #[inline]
+    fn process_aux_buses_sample(&mut self, mut out_l: f32, mut out_r: f32) -> (f32, f32) {
         for bus in &mut self.aux_buses {
             if bus.config.mute
                 && bus.gain_l_smooth.current().abs() < 1e-5
@@ -1222,7 +1264,33 @@ impl ObjectOrientedEngine {
             out_l += bl * (bus.gain_l_smooth.next_val() as f32);
             out_r += br * (bus.gain_r_smooth.next_val() as f32);
         }
+        (out_l, out_r)
+    }
 
+    #[inline]
+    fn apply_loop_boundary_fade(&mut self, pos: u64, mut out_l: f32, mut out_r: f32) -> (f32, f32) {
+        let fade_len = self.effective_loop_fade_len();
+        if fade_len > 0 && pos < self.loop_end && (self.loop_end - pos) <= (fade_len as u64) {
+            let rem = (self.loop_end - pos) as f32;
+            let out_ramp = (rem - 1.0) / (fade_len as f32);
+            out_l *= out_ramp;
+            out_r *= out_ramp;
+        }
+        if self.loop_fade_remaining > 0 {
+            let denom = self.loop_fade_len.max(1) as f32;
+            let in_ramp =
+                (self.loop_fade_len.saturating_sub(self.loop_fade_remaining)) as f32 / denom;
+            out_l *= in_ramp;
+            out_r *= in_ramp;
+            self.loop_fade_remaining -= 1;
+        }
+        (out_l, out_r)
+    }
+
+    #[inline]
+    fn render_aux_and_master_sample(&mut self, pos: u64, mix_l: f32, mix_r: f32) -> (f32, f32) {
+        let (pdcl, pdcr) = self.main_bus_pdc.process(mix_l, mix_r);
+        let (mut out_l, mut out_r) = self.process_aux_buses_sample(pdcl, pdcr);
         for (proc_fx, cfg) in self.master_inserts.iter_mut().zip(&self.master_insert_cfgs) {
             let sc = resolve_sidechain_sample(
                 &self.track_ids,
@@ -1234,15 +1302,7 @@ impl ObjectOrientedEngine {
             (out_l, out_r) = proc_fx.process_stereo_with_sidechain(cfg, out_l, out_r, sc);
         }
         let mg = self.master_gain_smooth.next_val() as f32;
-        out_l *= mg;
-        out_r *= mg;
-        if self.loop_fade_remaining > 0 {
-            let ramp =
-                (LOOP_FADE_SAMPLES - self.loop_fade_remaining) as f32 / (LOOP_FADE_SAMPLES as f32);
-            out_l *= ramp;
-            out_r *= ramp;
-            self.loop_fade_remaining -= 1;
-        }
+        let (out_l, out_r) = self.apply_loop_boundary_fade(pos, out_l * mg, out_r * mg);
         (
             if out_l.is_finite() { out_l } else { 0.0 },
             if out_r.is_finite() { out_r } else { 0.0 },
@@ -1276,7 +1336,7 @@ impl ObjectOrientedEngine {
                 self.track_master_sc_l[tr_idx] = ml;
                 self.track_master_sc_r[tr_idx] = mr;
             }
-            let (mix_l, mix_r) = self.render_aux_and_master_sample(raw_mix_l, raw_mix_r);
+            let (mix_l, mix_r) = self.render_aux_and_master_sample(pos, raw_mix_l, raw_mix_r);
             self.analyzer.push_stereo_sample(mix_l, mix_r);
             master_pk_l = master_pk_l.max(mix_l.abs());
             master_pk_r = master_pk_r.max(mix_r.abs());
@@ -1284,9 +1344,11 @@ impl ObjectOrientedEngine {
             out_r[i] = mix_r;
 
             let next_pos = pos.saturating_add(1);
-            if self.loop_enabled && self.loop_end > self.loop_start && next_pos >= self.loop_end {
+            let fade_len = self.effective_loop_fade_len();
+            if fade_len > 0 && next_pos >= self.loop_end {
                 self.playhead_samples = self.loop_start;
-                self.loop_fade_remaining = LOOP_FADE_SAMPLES;
+                self.loop_fade_len = fade_len;
+                self.loop_fade_remaining = fade_len;
             } else {
                 self.playhead_samples = next_pos;
             }

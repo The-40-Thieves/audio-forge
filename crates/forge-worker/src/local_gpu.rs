@@ -264,17 +264,24 @@ pub(crate) fn resolve_default_worker_script_with(
         .or_else(|| exe_path.and_then(resolve_packaged_worker_script))
 }
 
-/// Resolves the default local GPU worker command from `FORGE_GPU_WORKER_SCRIPT`,
-/// `BUILD_SOURCE_ROOT`, or the packaged sibling `python-worker/` layout next to the binary.
-pub fn resolve_default_local_worker() -> Result<LocalWorkerCommand> {
-    let override_path = std::env::var_os("FORGE_GPU_WORKER_SCRIPT").map(PathBuf::from);
+/// Resolves the worker script path from `FORGE_GPU_WORKER_SCRIPT`, `BUILD_SOURCE_ROOT`, or the
+/// packaged sibling `python-worker/` layout next to the current executable.
+pub(crate) fn resolve_default_worker_script(override_path: Option<PathBuf>) -> Option<PathBuf> {
+    // Locates packaged sibling `python-worker/` assets only (never used for privilege/auth).
+    // nosemgrep: rust.lang.security.current-exe.current-exe
     let exe_path = std::env::current_exe().ok();
-    let script = resolve_default_worker_script_with(
+    resolve_default_worker_script_with(
         override_path,
         Some(Path::new(BUILD_SOURCE_ROOT)),
         exe_path.as_deref(),
     )
-    .ok_or_else(|| {
+}
+
+/// Resolves the default local GPU worker command from `FORGE_GPU_WORKER_SCRIPT`,
+/// `BUILD_SOURCE_ROOT`, or the packaged sibling `python-worker/` layout next to the binary.
+pub fn resolve_default_local_worker() -> Result<LocalWorkerCommand> {
+    let override_path = std::env::var_os("FORGE_GPU_WORKER_SCRIPT").map(PathBuf::from);
+    let script = resolve_default_worker_script(override_path).ok_or_else(|| {
         ForgeError::WorkerError(
             "Could not locate python-worker/forge_gpu_worker.py; set FORGE_GPU_WORKER_SCRIPT"
                 .to_string(),

@@ -568,8 +568,7 @@ impl ForgeSpaceVerbAndPreampPlug {
         }
     }
 
-    pub(crate) fn process_slices(&mut self, main_slices: &mut [&mut [f32]]) {
-        let len = main_slices.first().map_or(0, |s| s.len());
+    fn sync_block_params(&mut self) -> f64 {
         let model = match self.params.neural_model_idx.value() {
             1 => AnalogHardwareModel::Fet1176AllButtons,
             2 => AnalogHardwareModel::TubeV76Triode,
@@ -591,8 +590,12 @@ impl ForgeSpaceVerbAndPreampPlug {
         );
         self.reverb_dsp
             .set_mod_depth(f64::from(self.params.mod_depth.value()));
-        let decay = reverb_decay_knob_to_rt60_secs(self.params.reverb_decay.value());
+        reverb_decay_knob_to_rt60_secs(self.params.reverb_decay.value())
+    }
 
+    pub(crate) fn process_slices(&mut self, main_slices: &mut [&mut [f32]]) {
+        let len = main_slices.first().map_or(0, |s| s.len());
+        let decay = self.sync_block_params();
         for i in 0..len {
             let pdrive = f64::from(self.params.preamp_drive.smoothed.next());
             let damp = f64::from(self.params.reverb_damping.smoothed.next());
