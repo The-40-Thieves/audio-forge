@@ -1,6 +1,6 @@
 //! Graph resolver linking `chna` track entries to parsed `axml` hierarchy objects and blocks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::adm_defs::{
     AdmObjectBlock, AdmSpeakerPosition, AdmTrackAssociation, AdmTrackKind, AdmTypeDefinition,
@@ -9,33 +9,50 @@ use crate::adm_defs::{
 };
 use crate::adm_xml::{ParsedAxml, RawBlock};
 
+fn expand_active_objects(
+    parsed: &ParsedAxml,
+    roots: Vec<String>,
+) -> Vec<(String, f64, Option<String>)> {
+    let mut queue: VecDeque<(String, f64, Option<String>)> =
+        roots.into_iter().map(|id| (id, 1.0_f64, None)).collect();
+    let mut visited = HashSet::new();
+    let mut expanded = Vec::new();
+    while let Some((oid, parent_gain, parent_bin)) = queue.pop_front() {
+        if !visited.insert(oid.clone()) {
+            continue;
+        }
+        let Some(obj) = parsed.objects.get(&oid) else {
+            continue;
+        };
+        let eff_gain = parent_gain * obj.gain;
+        let eff_bin = obj.binaural_mode.clone().or(parent_bin);
+        for child_id in &obj.object_refs {
+            if !visited.contains(child_id) {
+                queue.push_back((child_id.clone(), eff_gain, eff_bin.clone()));
+            }
+        }
+        expanded.push((oid, eff_gain, eff_bin));
+    }
+    expanded
+}
+
 fn collect_object_map(parsed: &ParsedAxml) -> HashMap<String, (String, Option<String>, f64)> {
-    let mut uid_meta: HashMap<String, (String, Option<String>, f64)> = HashMap::new();
-    let mut active_objs = HashSet::new();
+    let mut roots = Vec::new();
     for (_, content_refs) in &parsed.programmes {
         for cref in content_refs {
             if let Some(obj_refs) = parsed.contents.get(cref) {
-                for oref in obj_refs {
-                    active_objs.insert(oref.clone());
-                }
+                roots.extend(obj_refs.iter().cloned());
             }
         }
     }
-    let obj_iter: Vec<&String> = if active_objs.is_empty() {
-        parsed.objects.keys().collect()
-    } else {
-        active_objs
-            .iter()
-            .filter(|id| parsed.objects.contains_key(*id))
-            .collect()
-    };
-    for oid in obj_iter {
-        if let Some(obj) = parsed.objects.get(oid) {
+    if roots.is_empty() {
+        roots = parsed.objects.keys().cloned().collect();
+    }
+    let mut uid_meta: HashMap<String, (String, Option<String>, f64)> = HashMap::new();
+    for (oid, eff_gain, eff_bin) in expand_active_objects(parsed, roots) {
+        if let Some(obj) = parsed.objects.get(&oid) {
             for uid in &obj.uid_refs {
-                uid_meta.insert(
-                    uid.clone(),
-                    (oid.clone(), obj.binaural_mode.clone(), obj.gain),
-                );
+                uid_meta.insert(uid.clone(), (oid.clone(), eff_bin.clone(), eff_gain));
             }
         }
     }
@@ -237,6 +254,117 @@ pub(crate) fn resolve_adm_tracks(
             Err(msg) => errors.push(msg),
         }
     }
+    let unmapped: Vec<u16> = (1..=total_channels)
+        .filter(|ch| !seen_tracks.contains(ch))
+        .collect();
+    if !unmapped.is_empty() {
+        errors.push(format!(
+            "WAV channel(s) {unmapped:?} lack active chna/axml ADM associations"
+        ));
+    }
     associations.sort_by_key(|a| a.track_index);
     associations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adm_xml::{XmlAudioObject, XmlChannelFormat, XmlPackFormat, XmlTrackUid};
+
+    fn insert_object_formats(parsed: &mut ParsedAxml) {
+        parsed.pack_formats.insert(
+            "AP_1".into(),
+            XmlPackFormat {
+                type_def: Some(AdmTypeDefinition::Objects),
+                channel_refs: vec!["AC_1".into()],
+                ..Default::default()
+            },
+        );
+        parsed.channel_formats.insert(
+            "AC_1".into(),
+            XmlChannelFormat {
+                type_def: Some(AdmTypeDefinition::Objects),
+                blocks: Vec::new(),
+            },
+        );
+        parsed.track_uids.insert(
+            "ATU_1".into(),
+            XmlTrackUid {
+                channel_ref: Some("AC_1".into()),
+                pack_ref: Some("AP_1".into()),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn make_object_fixture(gain_parent: f64, gain_child: f64) -> ParsedAxml {
+        let mut parsed = ParsedAxml::default();
+        parsed
+            .programmes
+            .push(("APR_1".into(), vec!["ACO_1".into()]));
+        parsed
+            .contents
+            .insert("ACO_1".into(), vec!["AO_PARENT".into()]);
+        parsed.objects.insert(
+            "AO_PARENT".into(),
+            XmlAudioObject {
+                gain: gain_parent,
+                binaural_mode: Some("near".into()),
+                object_refs: vec!["AO_CHILD".into()],
+                ..Default::default()
+            },
+        );
+        parsed.objects.insert(
+            "AO_CHILD".into(),
+            XmlAudioObject {
+                gain: gain_child,
+                uid_refs: vec!["ATU_1".into()],
+                pack_refs: vec!["AP_1".into()],
+                object_refs: vec!["AO_PARENT".into()],
+                ..Default::default()
+            },
+        );
+        insert_object_formats(&mut parsed);
+        parsed
+    }
+
+    #[test]
+    fn resolves_nested_audio_object_references() {
+        let parsed = make_object_fixture(0.5, 0.5);
+        let chna = [ChnaAudioId {
+            track_index: 1,
+            uid: "ATU_1".into(),
+            track_ref: "AT_00031001_01".into(),
+            pack_ref: "AP_1".into(),
+        }];
+        let mut errors = Vec::new();
+        let resolved = resolve_adm_tracks(&parsed, &chna, 1, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].object_id.as_deref(), Some("AO_CHILD"));
+        assert_eq!(resolved[0].binaural_render_mode.as_deref(), Some("near"));
+        match &resolved[0].kind {
+            AdmTrackKind::Object { object_gain, .. } => {
+                assert!((*object_gain - 0.25).abs() < 1e-9);
+            }
+            other => panic!("expected Object, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unmapped_wav_channels() {
+        let parsed = make_object_fixture(1.0, 1.0);
+        let chna = [ChnaAudioId {
+            track_index: 1,
+            uid: "ATU_1".into(),
+            track_ref: "AT_00031001_01".into(),
+            pack_ref: "AP_1".into(),
+        }];
+        let mut errors = Vec::new();
+        let _ = resolve_adm_tracks(&parsed, &chna, 2, &mut errors);
+        assert!(
+            errors.iter().any(|e| e.contains("[2]")),
+            "expected error mentioning unmapped channel 2, got {errors:?}"
+        );
+    }
 }

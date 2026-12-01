@@ -30,6 +30,7 @@ import importlib
 import json
 import math
 import os
+import secrets
 import shutil
 import struct
 import sys
@@ -998,10 +999,17 @@ def _run_clearervoice_task(
     mod = importlib.import_module("clearvoice")
     cv = mod.ClearVoice(task=task, model_names=[model_name])
     output_wav = cv(input_path=str(input_path), online_write=False)
-    if not out_path.is_file():
-        cv.write(output_wav, output_path=str(out_path))
-    if not out_path.is_file():
-        raise RuntimeError(f"ClearerVoice {task} produced no output at {out_path}")
+    tmp_path = out_path.with_name(
+        f".{out_path.stem}.{secrets.token_hex(6)}{out_path.suffix}"
+    )
+    try:
+        cv.write(output_wav, output_path=str(tmp_path))
+        if not tmp_path.is_file():
+            raise RuntimeError(f"ClearerVoice {task} produced no output at {tmp_path}")
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 

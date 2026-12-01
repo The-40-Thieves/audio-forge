@@ -1247,6 +1247,44 @@ class Frontier2026AndMainTests(TestCase):
                 ],
             )
 
+    def test_clearervoice_overwrites_stale_existing_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "noisy.wav"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            NewTasksTests._write_click_wav(inp, secs=0.2)
+            stale_den = out_dir / "noisy_denoised_clearervoice.wav"
+            stale_rst = out_dir / "noisy_restored.wav"
+            stale_den.write_bytes(b"STALE_DENOISE")
+            stale_rst.write_bytes(b"STALE_RESTORE")
+
+            class FreshClearVoice:
+                def __init__(self, task: str, model_names: list[str]) -> None:
+                    self.task = task
+
+                def __call__(
+                    self, input_path: str, online_write: bool = False
+                ) -> bytes:
+                    return (
+                        b"FRESH_SE"
+                        if self.task == "speech_enhancement"
+                        else b"FRESH_SR"
+                    )
+
+                def write(self, data: bytes, output_path: str) -> None:
+                    Path(output_path).write_bytes(data)
+
+            fake_cv = types.ModuleType("clearvoice")
+            fake_cv.ClearVoice = FreshClearVoice  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, {"clearvoice": fake_cv}):
+                den = worker.run_denoise(inp, out_dir, backend="clearervoice")
+                rst = worker.run_restore(inp, out_dir, backend="clearervoice")
+            self.assertEqual(Path(str(den["denoised"])).read_bytes(), b"FRESH_SE")
+            self.assertEqual(Path(str(rst["restored"])).read_bytes(), b"FRESH_SR")
+            leftovers = [p.name for p in out_dir.iterdir() if p.name.startswith(".")]
+            self.assertEqual(leftovers, [])
+
     def test_yourmt3_transcribe_and_swiftf0_track(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

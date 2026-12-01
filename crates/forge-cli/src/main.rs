@@ -1757,9 +1757,15 @@ fn run_deliver_cli(a: DeliverCliArgs) -> anyhow::Result<()> {
 fn rust_f0_track_cli(
     input: &std::path::Path,
     hop_secs: f64,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> anyhow::Result<F0TrackResult> {
     let buf = AudioBuffer::load(input)?;
+    let actual_hop_secs = forge_vocal::yin_hop_secs(buf.sample_rate);
+    if (hop_secs - actual_hop_secs).abs() > 1e-4 {
+        warnings.push(format!(
+            "pure-Rust YIN fallback uses fixed {actual_hop_secs:.4}s hop (requested {hop_secs:.4}s)"
+        ));
+    }
     let scale = VocalScale::parse("C chromatic")?;
     let raw_frames = track_vocal_pitch(&buf, &scale, 1.0);
     let frames: Vec<F0TrackFrame> = raw_frames
@@ -1786,7 +1792,7 @@ fn rust_f0_track_cli(
     Ok(F0TrackResult {
         backend: "rust-yin".to_string(),
         sample_rate: buf.sample_rate,
-        hop_secs,
+        hop_secs: actual_hop_secs,
         voiced_ratio,
         median_f0_hz,
         frames,
@@ -2769,5 +2775,19 @@ mod tests {
         ])
         .expect("reaper e2e");
         assert!(jsfx_dir.join("Forge_Master_Limiter.jsfx").exists());
+    }
+
+    #[test]
+    fn rust_f0_track_cli_reports_actual_yin_hop_and_warns_on_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = write_test_stereo_sine(dir.path(), "f0.wav", 48_000);
+        let expected_hop = forge_vocal::yin_hop_secs(48_000);
+        let res = super::rust_f0_track_cli(&wav, 0.01, Vec::new()).expect("rust f0 track");
+        assert!((res.hop_secs - expected_hop).abs() < 1e-9);
+        assert!(
+            res.warnings.iter().any(|w| w.contains("fixed")),
+            "expected mismatch warning, got {:?}",
+            res.warnings
+        );
     }
 }

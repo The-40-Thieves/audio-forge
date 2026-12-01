@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
@@ -51,8 +51,15 @@ fn utc_now_iso8601() -> String {
 struct TaskRecord {
     detailed: DetailedTask,
     created_instant: Instant,
+    completed_instant: Option<Instant>,
     abort: Option<AbortHandle>,
     exec_state: Arc<AtomicU8>,
+}
+
+fn is_expired_terminal(rec: &TaskRecord, now: Instant) -> bool {
+    rec.detailed.status().is_terminal()
+        && now.saturating_duration_since(rec.completed_instant.unwrap_or(rec.created_instant))
+            >= Duration::from_millis(TASK_TTL_MS)
 }
 
 fn build_seed_task(task_id: &str, name: &str) -> Task {
@@ -70,9 +77,31 @@ pub(crate) struct TaskRegistry {
     records: Arc<RwLock<HashMap<String, TaskRecord>>>,
 }
 
+fn execute_if_queued(
+    exec_state: &AtomicU8,
+    name: &str,
+    args: &Value,
+    sandbox: &PathSandbox,
+) -> Option<CallToolResult> {
+    if exec_state
+        .compare_exchange(
+            EXEC_QUEUED,
+            EXEC_RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    Some(handlers::call_tool_result(name, args, sandbox))
+}
+
 impl TaskRegistry {
     async fn reserve_slot(&self, task_id: String, record: TaskRecord) -> Result<(), McpError> {
         let mut map = self.records.write().await;
+        let now = Instant::now();
+        map.retain(|_, r| !is_expired_terminal(r, now));
         let active = map
             .values()
             .filter(|r| !r.detailed.status().is_terminal())
@@ -85,14 +114,13 @@ impl TaskRegistry {
                 None,
             ));
         }
-        if map.len() >= MAX_RETAINED_TASKS
-            && let Some(evict_id) = map
-                .iter()
-                .filter(|(_, r)| r.detailed.status().is_terminal())
-                .min_by_key(|(_, r)| r.created_instant)
-                .map(|(id, _)| id.clone())
-        {
-            map.remove(&evict_id);
+        if map.len() >= MAX_RETAINED_TASKS {
+            return Err(McpError::internal_error(
+                format!(
+                    "Task retention buffer full (limit {MAX_RETAINED_TASKS}); wait for completed tasks to expire"
+                ),
+                None,
+            ));
         }
         map.insert(task_id, record);
         Ok(())
@@ -111,6 +139,7 @@ impl TaskRegistry {
         let record = TaskRecord {
             detailed: DetailedTask::new(seed_task.clone(), TaskPayload::Working),
             created_instant: Instant::now(),
+            completed_instant: None,
             abort: None,
             exec_state: Arc::clone(&exec_state),
         };
@@ -121,18 +150,7 @@ impl TaskRegistry {
         let tool_label = name.clone();
         let handle = tokio::spawn(async move {
             let outcome = tokio::task::spawn_blocking(move || {
-                if exec_state
-                    .compare_exchange(
-                        EXEC_QUEUED,
-                        EXEC_RUNNING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    return None;
-                }
-                Some(handlers::call_tool_result(&name, &args, &sandbox))
+                execute_if_queued(&exec_state, &name, &args, &sandbox)
             })
             .await;
             registry
@@ -165,6 +183,7 @@ impl TaskRegistry {
         let now = utc_now_iso8601();
         let mut task = rec.detailed.task.clone();
         task.last_updated_at = now;
+        rec.completed_instant = Some(Instant::now());
         rec.abort = None;
         match outcome {
             Ok(Some(res)) => {
@@ -241,6 +260,7 @@ impl TaskRegistry {
         let mut task = rec.detailed.task.clone();
         task.last_updated_at = utc_now_iso8601();
         task.status_message = Some("Cancelled by client".to_string());
+        rec.completed_instant = Some(Instant::now());
         rec.detailed = DetailedTask::new(task, TaskPayload::Cancelled);
         Ok(())
     }
@@ -259,6 +279,7 @@ mod tests {
                 TaskRecord {
                     detailed: DetailedTask::new(seed_task, TaskPayload::Working),
                     created_instant: Instant::now(),
+                    completed_instant: None,
                     abort: None,
                     exec_state: Arc::clone(&exec_state),
                 },
@@ -266,6 +287,29 @@ mod tests {
             .await
             .expect("reserve test slot");
         exec_state
+    }
+
+    async fn seed_completed_record(registry: &TaskRegistry, task_id: &str, completed_at: Instant) {
+        let mut task = build_seed_task(task_id, "test_tool");
+        task.status = TaskStatus::Completed;
+        registry
+            .reserve_slot(
+                task_id.to_string(),
+                TaskRecord {
+                    detailed: DetailedTask::new(
+                        task,
+                        TaskPayload::Completed {
+                            result: JsonObject::new(),
+                        },
+                    ),
+                    created_instant: completed_at,
+                    completed_instant: Some(completed_at),
+                    abort: None,
+                    exec_state: Arc::new(AtomicU8::new(EXEC_RUNNING)),
+                },
+            )
+            .await
+            .expect("reserve completed slot");
     }
 
     #[tokio::test]
@@ -319,5 +363,40 @@ mod tests {
                 .status(),
             TaskStatus::Working
         );
+    }
+
+    #[tokio::test]
+    async fn unexpired_completed_tasks_are_not_evicted_before_ttl() {
+        let registry = TaskRegistry::default();
+        let now = Instant::now();
+        for idx in 0..MAX_RETAINED_TASKS {
+            seed_completed_record(&registry, &format!("task-{idx}"), now).await;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sb = Arc::new(PathSandbox::new([tmp.path().to_path_buf()]).expect("sandbox"));
+        let Err(err) = registry
+            .spawn_tool_task("forge_status".to_string(), json!({}), sb)
+            .await
+        else {
+            panic!("expected buffer-full error while completed tasks are within TTL");
+        };
+        assert!(err.message.contains("Task retention buffer full"));
+        assert!(registry.get_task("task-0").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn expired_completed_tasks_are_evicted_after_ttl() {
+        let registry = TaskRegistry::default();
+        let now = Instant::now();
+        let expired = now
+            .checked_sub(Duration::from_millis(TASK_TTL_MS + 1_000))
+            .expect("instant minus ttl");
+        seed_completed_record(&registry, "task-0", expired).await;
+        for idx in 1..MAX_RETAINED_TASKS {
+            seed_completed_record(&registry, &format!("task-{idx}"), now).await;
+        }
+        seed_completed_record(&registry, "task-fresh", now).await;
+        assert!(registry.get_task("task-0").await.is_err());
+        assert!(registry.get_task("task-fresh").await.is_ok());
     }
 }

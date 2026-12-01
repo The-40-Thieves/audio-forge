@@ -239,7 +239,7 @@ mod tests {
 
     fn synth_object_wav_bytes() -> Vec<u8> {
         let mut body = Vec::new();
-        append_chunk(&mut body, b"fmt ", &build_fmt_payload(6, 48_000, 24));
+        append_chunk(&mut body, b"fmt ", &build_fmt_payload(1, 48_000, 24));
         append_chunk(&mut body, b"bext", &[0_u8; 602]);
         let mut chna = Vec::new();
         chna.extend_from_slice(&1_u16.to_le_bytes());
@@ -279,7 +279,7 @@ mod tests {
         assert!(!info.is_rf64);
         assert_eq!(
             (info.channels, info.sample_rate, info.bits_per_sample),
-            (6, 48_000, 24)
+            (1, 48_000, 24)
         );
         assert!(info.has_bext && info.has_chna && info.has_axml);
         assert_eq!(info.programme_kind, AdmProgrammeKind::ObjectOnly);

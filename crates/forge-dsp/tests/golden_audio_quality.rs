@@ -522,7 +522,12 @@ fn spatial_adm_bwf_qc_rejects_bed_with_unmapped_wav_channels() {
     let wav = build_wav_with_adm(48_000, &channels, Some((&chna, axml)));
     let rep =
         audit_spatial_adm_bwf_reader(&mut Cursor::new(wav), Path::new("partial_bed.wav")).unwrap();
-    assert_eq!(rep.programme_kind, AdmProgrammeKind::ChannelBedOnly);
+    assert_eq!(rep.programme_kind, AdmProgrammeKind::UnsupportedOrMalformed);
+    assert!(
+        rep.adm.metadata_errors.iter().any(|e| e.contains("[6]")),
+        "expected unmapped channel 6 error, got {:?}",
+        rep.adm.metadata_errors
+    );
     assert_eq!(
         rep.loudness_status,
         LoudnessVerificationStatus::UnverifiedInvalidMetadata
