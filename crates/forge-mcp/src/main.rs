@@ -557,6 +557,7 @@ struct IdleTimeoutStream {
     inner: TcpStream,
     sleep: Pin<Box<Sleep>>,
     authenticated: Arc<AtomicBool>,
+    auth_applied: bool,
     pre_auth_timeout: Duration,
     idle_timeout: Duration,
 }
@@ -572,16 +573,25 @@ impl IdleTimeoutStream {
             inner,
             sleep: Box::pin(tokio::time::sleep(pre_auth_timeout)),
             authenticated,
+            auth_applied: false,
             pre_auth_timeout,
             idle_timeout,
         }
     }
 
     fn current_timeout(&self) -> Duration {
-        if self.authenticated.load(Ordering::Acquire) {
+        if self.auth_applied || self.authenticated.load(Ordering::Acquire) {
             self.idle_timeout
         } else {
             self.pre_auth_timeout
+        }
+    }
+
+    fn maybe_apply_auth_upgrade(&mut self) {
+        if !self.auth_applied && self.authenticated.load(Ordering::Acquire) {
+            self.auth_applied = true;
+            let deadline = Instant::now() + self.idle_timeout;
+            self.sleep.as_mut().reset(deadline);
         }
     }
 }
@@ -592,6 +602,7 @@ impl AsyncRead for IdleTimeoutStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        self.maybe_apply_auth_upgrade();
         let prev_len = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
@@ -622,6 +633,7 @@ impl AsyncWrite for IdleTimeoutStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.maybe_apply_auth_upgrade();
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
@@ -1790,6 +1802,63 @@ mod tests {
 
         ct.cancel();
         let _ = handle.await;
+    }
+
+    struct SlowOkBody(Option<&'static [u8]>);
+
+    impl hyper::body::Body for SlowOkBody {
+        type Data = hyper::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(
+                self.0
+                    .take()
+                    .map(|b| Ok(hyper::body::Frame::data(hyper::body::Bytes::from_static(b)))),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn http_authenticated_slow_request_upgrades_past_pre_auth_timeout() {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let auth = Arc::new(AtomicBool::new(false));
+            let io = TokioIo::new(IdleTimeoutStream::new(
+                stream,
+                Arc::clone(&auth),
+                Duration::from_millis(80),
+                Duration::from_secs(5),
+            ));
+            let slow = hyper::service::service_fn(|_req| async {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(SlowOkBody(Some(b"ok"))))
+            });
+            let wrapped = hyper::service::service_fn(move |req| {
+                handle_http_request(req, slow, Arc::from("s3cr3t"), None, Arc::clone(&auth))
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(io, wrapped)
+                .await;
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer s3cr3t\r\nContent-Length: 0\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 "), "got: {text}");
+        assert!(text.contains("ok"), "got: {text}");
+        let _ = srv.await;
     }
 
     #[tokio::test]

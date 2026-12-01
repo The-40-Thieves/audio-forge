@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)build a release for, e.g. v0.2.0"
-        required: true
+        description: "Optional tag assertion matching the dispatched tag ref, e.g. v0.2.0"
+        required: false
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      INPUT_TAG: ${{ inputs.tag }}
       CARGO_AUDIT_TAG: cargo-audit/v0.23.0
       CARGO_AUDIT_ASSET: cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
       CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
@@ -41,7 +41,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify immutable tag commit matches workflow context
@@ -49,18 +48,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::Release workflow must run on a tag ref (dispatch via gh workflow run release.yml --ref <tag>)."
+            exit 1
+          fi
+          tag="$GITHUB_REF_NAME"
+          if [ -n "${INPUT_TAG:-}" ] && [ "$INPUT_TAG" != "$tag" ]; then
+            echo "::error::Dispatched tag input '$INPUT_TAG' does not match checked-out tag ref '$tag'."
+            exit 1
+          fi
+          tag_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
           head_commit="$(git rev-parse HEAD)"
           if [ "$head_commit" != "$tag_commit" ]; then
-            echo "::error::Checked-out HEAD ($head_commit) does not match tag $TAG ($tag_commit)"
+            echo "::error::Checked-out HEAD ($head_commit) does not match tag $tag ($tag_commit)"
             exit 1
           fi
           if [ "$GITHUB_SHA" != "$tag_commit" ]; then
-            echo "::error::Workflow dispatch context ($GITHUB_SHA) does not match refs/tags/$TAG ($tag_commit). Re-run workflow_dispatch with --ref $TAG so SLSA provenance binds to the tag commit."
+            echo "::error::Workflow SHA ($GITHUB_SHA) does not match refs/tags/$tag ($tag_commit)."
             exit 1
           fi
           {
-            echo "tag=$TAG"
+            echo "tag=$tag"
             echo "commit_sha=$tag_commit"
           } >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
@@ -123,12 +131,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-and-audit.outputs.commit_sha }}
           persist-credentials: false
       - name: Verify checked-out commit matches audited tag SHA
         shell: bash
         run: |
           set -euo pipefail
+          test "$GITHUB_SHA" = "$COMMIT_SHA"
           test "$(git rev-parse HEAD)" = "$COMMIT_SHA"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
@@ -206,10 +214,9 @@ jobs:
     env:
       TAG: ${{ needs.resolve-and-audit.outputs.tag }}
       COMMIT_SHA: ${{ needs.resolve-and-audit.outputs.commit_sha }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Verify live tag commit matches workflow SHA before attestation
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$GITHUB_SHA" = "$COMMIT_SHA"
