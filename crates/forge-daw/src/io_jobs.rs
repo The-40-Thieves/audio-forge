@@ -136,24 +136,27 @@ impl ForgeDawApp {
             self.status_line = "Enter a WAV/audio file path to import".to_string();
             return;
         }
-        let path = PathBuf::from(&raw);
+        let disk_path = PathBuf::from(&raw);
+        let proj_dir = self.project_dir();
         let target_sr = self.project.sample_rate;
         let target_track = self
             .selected_track_idx
             .min(self.project.tracks.len().saturating_sub(1));
         let start_samples = self.playhead_samples();
         self.start_io_job("Importing audio clip", move || {
+            let stored_path =
+                forge_engine::normalize_project_media_path(&disk_path, proj_dir.as_deref());
             let mut cache = ClipCache::default();
             let buf = cache
-                .load_clip_for_rate(&path, target_sr)
+                .load_clip_from_path_for_rate(stored_path.clone(), &disk_path, target_sr)
                 .map_err(|e| format!("Import failed: {e}"))?;
-            let name = path
+            let name = disk_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Clip")
                 .to_string();
             Ok(IoJobOutcome::ImportedAudio {
-                path,
+                path: stored_path,
                 name,
                 buf: (*buf).clone(),
                 target_track,
@@ -220,19 +223,20 @@ impl ForgeDawApp {
         let track_idx = rec.track_idx();
         let start_samples = rec.start_timeline_samples();
         let obj_id = self.project.alloc_id();
-        let out_wav = self
+        let disk_wav = self
             .project_media_dir()
             .join(format!("recording_{obj_id}.wav"));
+        let stored_path = self.normalize_media_path(&disk_wav);
         let target_sr = self.project.sample_rate;
         if let Some(ref eng) = self.audio {
             eng.set_playing(false);
         }
         self.start_io_job("Saving live recording", move || {
             let take = rec
-                .stop_and_save_with_status(&out_wav, target_sr)
+                .stop_and_save_with_status(&disk_wav, target_sr)
                 .map_err(|e| format!("Recording failed: {e}"))?;
             Ok(IoJobOutcome::SavedRecording {
-                path: out_wav,
+                path: stored_path,
                 buf: take.buffer,
                 track_idx,
                 start_samples,
@@ -452,5 +456,79 @@ mod tests {
         assert_eq!(clips[0].0, rel_path);
         assert!((clips[0].1.channels[0][100] - 0.75).abs() < 1e-4);
         assert_eq!(project.tracks[0].objects[0].source_path, rel_path);
+    }
+
+    #[test]
+    fn nested_relative_project_normalizes_media_dir_and_reloads_cleanly() {
+        let dir = tempfile::tempdir().expect("temp root");
+        let sessions = dir.path().join("sessions");
+        let media = sessions.join("session_media");
+        std::fs::create_dir_all(&media).expect("media dir");
+        let wav_abs = media.join("recording_1.wav");
+        AudioBuffer::from_channels(vec![vec![0.5; 4_800]; 2], 48_000)
+            .expect("buf")
+            .save_wav(&wav_abs, 24)
+            .expect("save");
+
+        let proj_path = PathBuf::from("sessions").join("session.forgeproj");
+        let proj_dir = proj_path.parent();
+        let disk_wav = PathBuf::from("sessions")
+            .join("session_media")
+            .join("recording_1.wav");
+        let stored_path = forge_engine::normalize_project_media_path(&disk_wav, proj_dir);
+        assert_eq!(
+            stored_path,
+            PathBuf::from("session_media").join("recording_1.wav")
+        );
+
+        let mut proj = DawProject::new("NestedProj", 48_000, 120.0);
+        let obj_id = proj.alloc_id();
+        proj.tracks[0].objects.push(AudioObject::new(
+            obj_id,
+            "Take 1",
+            stored_path.clone(),
+            4_800,
+        ));
+        let proj_abs = dir.path().join(&proj_path);
+        proj.save_to_file(&proj_abs).expect("save proj");
+
+        let IoJobOutcome::LoadedProject {
+            clips,
+            missing_clips,
+            ..
+        } = load_project_and_clips(&proj_abs).expect("reload nested proj")
+        else {
+            panic!("expected LoadedProject");
+        };
+        assert!(missing_clips.is_empty(), "{missing_clips:?}");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].0, stored_path);
+        assert!((clips[0].1.channels[0][100] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_cwd_relative_project_path_still_resolves() {
+        let dir = tempfile::tempdir().expect("temp root");
+        let legacy_rel = Path::new("Cargo.toml");
+        assert!(legacy_rel.exists(), "Cargo.toml should exist in crate CWD");
+
+        // When project-relative does not exist, a relative CWD-existing file falls back cleanly.
+        let resolved_cwd = forge_engine::resolve_project_media_path(legacy_rel, Some(dir.path()));
+        assert_eq!(resolved_cwd, legacy_rel);
+
+        // When project-relative DOES exist under `proj_dir`, it takes precedence over CWD.
+        let proj_copy = dir.path().join(legacy_rel);
+        std::fs::write(&proj_copy, b"# shadow").expect("write proj-relative copy");
+        let resolved_proj = forge_engine::resolve_project_media_path(legacy_rel, Some(dir.path()));
+        assert_eq!(resolved_proj, proj_copy);
+    }
+
+    #[test]
+    fn external_relative_import_normalizes_to_absolute_for_nested_project() {
+        let ext_rel = Path::new("external_audio").join("loop.wav");
+        let normalized =
+            forge_engine::normalize_project_media_path(&ext_rel, Some(Path::new("sessions")));
+        assert!(normalized.is_absolute(), "{normalized:?}");
+        assert!(normalized.ends_with(&ext_rel), "{normalized:?}");
     }
 }

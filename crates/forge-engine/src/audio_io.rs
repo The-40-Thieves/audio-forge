@@ -182,9 +182,11 @@ impl RealtimeOutputResampler {
 struct StereoSpscRingBuffer {
     left: Box<[AtomicU32]>,
     right: Box<[AtomicU32]>,
+    frame_idx: Box<[AtomicU64]>,
     mask: usize,
     write_pos: AtomicUsize,
     read_pos: AtomicUsize,
+    produced_frames: AtomicU64,
     dropped_frames: AtomicU64,
 }
 
@@ -193,12 +195,15 @@ impl StereoSpscRingBuffer {
         let cap = min_capacity.max(1024).next_power_of_two();
         let left: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
         let right: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        let frame_idx: Vec<AtomicU64> = (0..cap).map(|_| AtomicU64::new(0)).collect();
         Self {
             left: left.into_boxed_slice(),
             right: right.into_boxed_slice(),
+            frame_idx: frame_idx.into_boxed_slice(),
             mask: cap - 1,
             write_pos: AtomicUsize::new(0),
             read_pos: AtomicUsize::new(0),
+            produced_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
         }
     }
@@ -211,6 +216,9 @@ impl StereoSpscRingBuffer {
     /// Wait-free, zero-allocation push from the real-time audio input thread.
     #[inline]
     fn push_stereo(&self, l: f32, r: f32) -> bool {
+        let frame = self.produced_frames.load(Ordering::Relaxed);
+        self.produced_frames
+            .store(frame.wrapping_add(1), Ordering::Release);
         let w = self.write_pos.load(Ordering::Relaxed);
         let r_pos = self.read_pos.load(Ordering::Acquire);
         if w.wrapping_sub(r_pos) >= self.capacity() {
@@ -220,10 +228,12 @@ impl StereoSpscRingBuffer {
         let slot = w & self.mask;
         self.left[slot].store(l.to_bits(), Ordering::Relaxed);
         self.right[slot].store(r.to_bits(), Ordering::Relaxed);
+        self.frame_idx[slot].store(frame, Ordering::Relaxed);
         self.write_pos.store(w.wrapping_add(1), Ordering::Release);
         true
     }
 
+    #[cfg(test)]
     /// Drains all currently available frames from the ring buffer into `dst_l` / `dst_r`.
     fn drain_into(&self, dst_l: &mut Vec<f64>, dst_r: &mut Vec<f64>) -> usize {
         let r_pos = self.read_pos.load(Ordering::Relaxed);
@@ -246,23 +256,53 @@ impl StereoSpscRingBuffer {
         avail
     }
 
-    fn drain_into_preserving_time(
-        &self,
-        dst_l: &mut Vec<f64>,
-        dst_r: &mut Vec<f64>,
-        seen_dropped: &mut u64,
-    ) -> usize {
-        let drained = self.drain_into(dst_l, dst_r);
-        let total_dropped = self.dropped_frames();
-        let gap = total_dropped.saturating_sub(*seen_dropped);
-        if gap > 0 {
-            *seen_dropped = total_dropped;
-            let fill = usize::try_from(gap).unwrap_or(usize::MAX);
-            dst_l.resize(dst_l.len().saturating_add(fill), 0.0);
-            dst_r.resize(dst_r.len().saturating_add(fill), 0.0);
-            return drained.saturating_add(fill);
+    /// Drains available frames while inserting zero-filled silence at each exact producer-side gap.
+    fn drain_into_preserving_time(&self, dst_l: &mut Vec<f64>, dst_r: &mut Vec<f64>) -> usize {
+        let r_pos = self.read_pos.load(Ordering::Relaxed);
+        let w = self.write_pos.load(Ordering::Acquire);
+        let avail = w.wrapping_sub(r_pos).min(self.capacity());
+        if avail == 0 {
+            return 0;
         }
-        drained
+        dst_l.reserve(avail);
+        dst_r.reserve(avail);
+        let mut appended = 0_usize;
+        for i in 0..avail {
+            let slot = r_pos.wrapping_add(i) & self.mask;
+            let frame = self.frame_idx[slot].load(Ordering::Relaxed);
+            let expected = dst_l.len() as u64;
+            if let Some(gap) = frame.checked_sub(expected)
+                && gap > 0
+            {
+                let fill = usize::try_from(gap).unwrap_or(usize::MAX);
+                dst_l.resize(dst_l.len().saturating_add(fill), 0.0);
+                dst_r.resize(dst_r.len().saturating_add(fill), 0.0);
+                appended = appended.saturating_add(fill);
+            }
+            let l = f32::from_bits(self.left[slot].load(Ordering::Relaxed));
+            let r = f32::from_bits(self.right[slot].load(Ordering::Relaxed));
+            dst_l.push(f64::from(l));
+            dst_r.push(f64::from(r));
+            appended = appended.saturating_add(1);
+        }
+        self.read_pos
+            .store(r_pos.wrapping_add(avail), Ordering::Release);
+        appended
+    }
+
+    /// Appends silence for any overrun frames dropped after the last retained producer frame.
+    fn pad_trailing_drops(&self, dst_l: &mut Vec<f64>, dst_r: &mut Vec<f64>) -> usize {
+        let total_produced = self.produced_frames.load(Ordering::Acquire);
+        let Some(gap) = total_produced.checked_sub(dst_l.len() as u64) else {
+            return 0;
+        };
+        if gap == 0 {
+            return 0;
+        }
+        let fill = usize::try_from(gap).unwrap_or(usize::MAX);
+        dst_l.resize(dst_l.len().saturating_add(fill), 0.0);
+        dst_r.resize(dst_r.len().saturating_add(fill), 0.0);
+        fill
     }
 
     fn dropped_frames(&self) -> u64 {
@@ -734,19 +774,17 @@ impl LiveRecorder {
             .spawn(move || {
                 let mut l = Vec::<f64>::with_capacity(init_cap);
                 let mut r = Vec::<f64>::with_capacity(init_cap);
-                let mut seen_dropped = 0_u64;
                 while !stop_consumer.load(Ordering::Acquire) {
-                    if ring_consumer.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped)
-                        == 0
-                    {
+                    if ring_consumer.drain_into_preserving_time(&mut l, &mut r) == 0 {
                         thread::sleep(Duration::from_millis(8));
                     }
                 }
-                ring_consumer.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped);
+                ring_consumer.drain_into_preserving_time(&mut l, &mut r);
+                ring_consumer.pad_trailing_drops(&mut l, &mut r);
                 CapturedAudioRaw {
                     left: l,
                     right: r,
-                    dropped_frames: seen_dropped,
+                    dropped_frames: ring_consumer.dropped_frames(),
                 }
             })
             .map_err(|e| ForgeError::AudioIo {
@@ -1108,21 +1146,38 @@ mod tests {
     #[test]
     fn recording_overrun_preserves_elapsed_time_and_reports_dropouts() {
         let ring = StereoSpscRingBuffer::new(1024);
-        for _ in 0..1024 {
-            assert!(ring.push_stereo(0.5, 0.5));
-        }
-        for _ in 0..128 {
-            assert!(!ring.push_stereo(0.25, 0.25));
-        }
-        let (mut l, mut r, mut seen_dropped) = (Vec::new(), Vec::new(), 0_u64);
-        ring.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped);
-        for _ in 0..64 {
-            assert!(ring.push_stereo(-0.5, -0.5));
-        }
-        ring.drain_into_preserving_time(&mut l, &mut r, &mut seen_dropped);
-        assert_eq!(seen_dropped, 128);
-        assert_eq!(l.len(), 1024 + 128 + 64);
-        assert!(l[1024..1024 + 128].iter().all(|&s| s == 0.0));
-        assert!(l[1024 + 128..].iter().all(|&s| (s + 0.5).abs() < 1e-6));
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        let push_n = |n: usize, v: f32| {
+            for _ in 0..n {
+                assert!(ring.push_stereo(v, v));
+            }
+        };
+        let drop_n = |n: usize| {
+            for _ in 0..n {
+                assert!(!ring.push_stereo(0.9, 0.9));
+            }
+        };
+        push_n(200, 0.25);
+        ring.drain_into_preserving_time(&mut l, &mut r);
+        push_n(1024, 0.5);
+        ring.drain_into_preserving_time(&mut l, &mut r);
+        push_n(1024, 0.5);
+        drop_n(100);
+        ring.drain_into_preserving_time(&mut l, &mut r);
+        push_n(64, -0.5);
+        ring.drain_into_preserving_time(&mut l, &mut r);
+        push_n(1024, 0.75);
+        drop_n(25);
+        ring.drain_into_preserving_time(&mut l, &mut r);
+        ring.pad_trailing_drops(&mut l, &mut r);
+
+        assert_eq!(ring.dropped_frames(), 125);
+        assert_eq!(l.len(), 3461);
+        assert!(l[..200].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert!(l[200..2248].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert!(l[2248..2348].iter().all(|&s| s == 0.0));
+        assert!(l[2348..2412].iter().all(|&s| (s + 0.5).abs() < 1e-6));
+        assert!(l[2412..3436].iter().all(|&s| (s - 0.75).abs() < 1e-6));
+        assert!(l[3436..].iter().all(|&s| s == 0.0));
     }
 }
