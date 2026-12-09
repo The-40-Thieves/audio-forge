@@ -82,6 +82,8 @@ benchmarks.
 - Keep a PR to one logical change; it's fine to stack PRs.
 - By contributing you agree your work is licensed under the
   [Apache License 2.0](LICENSE), the same as the project.
+- Sign [The 40 Thieves Contributor License Agreement](https://github.com/The-40-Thieves/.github/blob/main/CLA.md)
+  once; the `cla` check on your first pull request gives the sentence to post.
 
 ## Releases
 
