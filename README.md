@@ -1,5 +1,7 @@
 # ForgeAudio (`audio-forge`)
 
+[Project page](https://the40thieves.dev/audio-forge/) · [Demo](https://the40thieves.dev/audio-forge/#demo) · [Docs](https://docs.the40thieves.dev/audio-forge) · [Install](https://the40thieves.dev/audio-forge/#install) · [Issues](https://github.com/The-40-Thieves/audio-forge/issues)
+
 **An audio delivery pipeline that AI agents can drive.** Hand it a track and a target (Spotify, Apple Music, YouTube, broadcast), and it returns a repaired, spec-compliant master plus a measured report that says whether the file is ready to ship and why. On request it also produces separated stems, MIDI and a REAPER session.
 
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/The-40-Thieves/audio-forge?utm_source=badge)
