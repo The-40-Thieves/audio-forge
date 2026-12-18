@@ -190,6 +190,8 @@ audio-forge/
 
 ### Deliver from the command line
 
+Build from source with Rust and Cargo. From the repository root, put a copy of your input at `mix.wav` and create the `out` directory. Start with the first command below, then check the printed measurements before choosing another target.
+
 ```bash
 cargo run --release --bin forge -- deliver mix.wav -o out/master.wav --target spotify
 cargo run --release --bin forge -- deliver mix.wav -o out/master.wav --lufs -10 --ceiling-dbtp -1.5
