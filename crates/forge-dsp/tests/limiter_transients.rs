@@ -157,7 +157,7 @@ fn offline_limiter_ramps_its_attack() {
             let gains: Vec<Option<f64>> = x
                 .iter()
                 .zip(&out)
-                .map(|(&i, &o)| (i.abs() > 0.05).then(|| o / i))
+                .map(|(&i, &o)| (i.abs() > 0.05).then_some(o / i))
                 .collect();
             let max_gain = gains.iter().flatten().fold(0.0_f64, |m, &g| m.max(g));
             let max_step = gains
