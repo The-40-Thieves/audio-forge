@@ -279,8 +279,14 @@ jobs:
           else
             sha256sum -c tools/SHA256SUMS
           fi
-          unzip -q "tools/$pv_asset" -d tools/pluginval
-          unzip -q "tools/$cv_asset" -d tools/clap-validator
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Git Bash on Windows runners does not always include unzip.
+            pwsh -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'tools/$pv_asset' -DestinationPath 'tools/pluginval' -ErrorAction Stop"
+            pwsh -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'tools/$cv_asset' -DestinationPath 'tools/clap-validator' -ErrorAction Stop"
+          else
+            unzip -q "tools/$pv_asset" -d tools/pluginval
+            unzip -q "tools/$cv_asset" -d tools/clap-validator
+          fi
           # Some clap-validator releases nest a tarball inside the zip.
           find tools/clap-validator -name '*.tar.gz' -exec tar -xzf {} -C tools/clap-validator \;
 
