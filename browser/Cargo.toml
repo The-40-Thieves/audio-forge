@@ -1,0 +1,24 @@
+[package]
+name = "forge-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+authors.workspace = true
+description = "Offline WebAssembly bridge to Audio Forge loudness mastering"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+forge-core = { path = "../crates/forge-core" }
+forge-dsp = { path = "../crates/forge-dsp" }
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

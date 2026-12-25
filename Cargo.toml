@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "browser",
     "crates/forge-core",
     "crates/forge-dsp",
     "crates/forge-vocal",
@@ -92,3 +93,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = false
+
+[profile.browser]
+inherits = "release"
+strip = true
+panic = "abort"
