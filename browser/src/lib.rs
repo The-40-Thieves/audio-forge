@@ -11,12 +11,22 @@ struct Session {
 }
 thread_local! { static SESSION: RefCell<Session> = RefCell::new(Session::default()); }
 
-#[unsafe(no_mangle)]
+// SAFETY: This standalone WebAssembly module owns this export name.
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(unsafe_code, reason = "fixed WebAssembly ABI")
+)]
+#[cfg_attr(target_arch = "wasm32", unsafe(no_mangle))]
 pub extern "C" fn reset() {
     SESSION.with_borrow_mut(|s| *s = Session::default());
 }
 
-#[unsafe(no_mangle)]
+// SAFETY: This standalone WebAssembly module owns this export name.
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(unsafe_code, reason = "fixed WebAssembly ABI")
+)]
+#[cfg_attr(target_arch = "wasm32", unsafe(no_mangle))]
 pub extern "C" fn prepare(rate: u32, channels: usize, frames: usize) -> *mut f32 {
     reset();
     if !matches!(rate, 44100 | 48000)
@@ -33,7 +43,12 @@ pub extern "C" fn prepare(rate: u32, channels: usize, frames: usize) -> *mut f32
     })
 }
 
-#[unsafe(no_mangle)]
+// SAFETY: This standalone WebAssembly module owns this export name.
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(unsafe_code, reason = "fixed WebAssembly ABI")
+)]
+#[cfg_attr(target_arch = "wasm32", unsafe(no_mangle))]
 pub extern "C" fn master(target: f64, ceiling: f64) -> i32 {
     SESSION.with_borrow_mut(|s| {
         if s.frames == 0 || !(-30.0..=-8.0).contains(&target) || !(-6.0..=-0.1).contains(&ceiling) {
