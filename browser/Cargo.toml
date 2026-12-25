@@ -1,0 +1,21 @@
+[package]
+name = "forge-browser"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+forge-core = { path = "../crates/forge-core" }
+forge-dsp = { path = "../crates/forge-dsp" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+panic = "abort"
